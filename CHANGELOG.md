@@ -6,6 +6,13 @@ Settings → About, next to the matching update.
 Add an entry with every pull request: a `## YYYY-MM-DD · Title (#PR)` heading and a
 few short bullets written for the people who use the app, not for developers.
 
+## 2026-11-29 · Bring employees in from Square (#69)
+- Employees → Sync with Square shows your Square team next to the app's list. Pick who to add, who to link to someone already here, and which changes made in Square to take. Nothing changes until you confirm.
+- When something was changed in both Square and the app, you choose which to keep. A sync never renames anyone here, because pay history follows the name.
+- Square hours for a linked person come in under the name used here, so the same person doesn't show up twice in a timesheet.
+- If a name already has pay history here, the app asks you to confirm it's the same person before adding them.
+- Employees can now have an email and a phone number.
+
 ## 2026-11-27 · Safer software updates (#68)
 - An update is only switched to when every file of the new version is there and unchanged since it was built. A build that was cut short is never started.
 - After switching, the new version must keep working for 15 seconds before it's kept. One that starts and then crashes is rolled back to the previous version, as before.
