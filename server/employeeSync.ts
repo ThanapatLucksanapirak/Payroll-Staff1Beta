@@ -23,7 +23,7 @@ import * as settings from "./settings";
 import { type StoredEmployee, listEmployees, mutateDirectory, nameSuggestions } from "./employees";
 import { type SquareTeamMember, type TeamMemberChanges, SquareError, createTeamMember, getTeamMember, listTeamMembers, updateTeamMember } from "./square";
 import { maintenanceActive } from "./maintenance";
-import { type ToastEmployee, ToastError, createToastEmployee, getToastCreds, getToastEmployee, listToastEmployees, renameToastEmployee, setToastEmployeeActive } from "./toast";
+import { type ToastEmployee, ToastError, createToastEmployee, getToastCreds, getToastEmployee, listToastEmployees, renameToastEmployee, setToastEmployeeActive, toastNameProblem, toastPhone } from "./toast";
 import { actorOf, audit } from "./audit";
 import { db } from "./db";
 
@@ -167,41 +167,56 @@ async function toastCreds(site: Site) {
   if (!c) throw Object.assign(new Error("Connect Toast for this location in Settings → Locations."), { status: 400 });
   return c;
 }
+/** Shown by the name they go by (Toast's chosen name), and matched by the legal one too. */
 function toastRemote(e: ToastEmployee): RemotePerson {
+  const shown = joinName(e.chosenName || e.firstName, e.lastName);
+  const legal = joinName(e.firstName, e.lastName);
   return {
     externalId: e.guid,
-    fields: normFields({ name: joinName(e.firstName, e.lastName), email: e.email, phone: e.phone, active: !e.deleted }),
+    fields: normFields({ name: shown, email: e.email, phone: e.phone, active: !e.deleted }),
     updatedAt: e.modifiedDate,
     readOnly: null,
+    ...(legal && legal !== shown ? { otherNames: [legal] } : {}),
   };
 }
+/** Thrown when part of an update went through: `partial` is the person as the provider now has them. */
+export class PartlySent extends Error { constructor(message: string, public partial: RemotePerson, public cause: unknown) { super(message); } }
 const toastWriter: EmployeeWriter = {
   async get(site, guid) {
     const e = await getToastEmployee(site.id, await toastCreds(site), guid);
-    return e ? { person: toastRemote(e), sharedElsewhere: false, firstName: e.firstName } : null;
+    return e ? { person: toastRemote(e), sharedElsewhere: false, firstName: e.chosenName || e.firstName } : null;
   },
   async everyone(site) {
     return (await listToastEmployees(site.id, await toastCreds(site))).map(toastRemote);
   },
   async create(site, f) {
+    const bad = toastNameProblem(f.name);
+    if (bad) throw Object.assign(new ToastError(bad), { httpStatus: 400 });
     const { given, family } = splitName(f.name);
     return toastRemote(await createToastEmployee(site.id, await toastCreds(site), { firstName: given, lastName: family, email: f.email, phone: f.phone }));
   },
   async update(site, guid, c, firstName) {
     const creds = await toastCreds(site);
+    if (c.name !== undefined) { const bad = toastNameProblem(c.name); if (bad) throw Object.assign(new ToastError(bad), { httpStatus: 400 }); }
     let e: ToastEmployee | null = null;
+    // Status first: it's the step Toast may refuse (an open time entry), and then nothing was changed.
+    if (c.active !== undefined) e = await setToastEmployeeActive(site.id, creds, guid, c.active);
     if (c.name !== undefined) {
+      const now = e ?? await getToastEmployee(site.id, creds, guid);
+      if (!now) throw new ToastError("Toast no longer has this employee.");
       const first = (firstName ?? "").trim().replace(/\s+/g, " ");
       const { given, family } = first && c.name.startsWith(`${first} `) && c.name.length > first.length + 1
         ? { given: first, family: c.name.slice(first.length + 1) }
         : splitName(c.name);
-      e = await renameToastEmployee(site.id, creds, guid, { firstName: given, lastName: family });
+      try { e = await renameToastEmployee(site.id, creds, guid, { first: given, lastName: family }, now); } catch (err: any) {
+        if (c.active === undefined) throw err;
+        throw new PartlySent(`the name wasn't: ${err?.message ?? err}`, toastRemote(now), err);
+      }
     }
-    if (c.active !== undefined) e = await setToastEmployeeActive(site.id, creds, guid, c.active);
     if (!e) { e = await getToastEmployee(site.id, creds, guid); if (!e) throw new ToastError("Toast no longer has this employee."); }
     return toastRemote(e);
   },
-  phoneProblem: () => null,
+  phoneProblem: (phone) => (!phone || toastPhone(phone) ? null : "Toast needs the phone number with a +1, +44 or +353 country code. Fix it here first."),
   // Toast's API changes names and archives; email and phone are changed in Toast.
   writable: ["name", "active"],
   idempotentCreate: false,
@@ -209,7 +224,7 @@ const toastWriter: EmployeeWriter = {
   fatal(err) {
     if (!(err instanceof ToastError)) return null;
     if (err.code === "UNAUTHORIZED") return err.message;
-    if (err.code === "FORBIDDEN") return "Your Toast API access can only read. Sending changes needs a Toast integration with employee write access (labor.employees:write). Ask Toast about it, or make the change in Toast.";
+    if (err.code === "FORBIDDEN") return "Toast refused access. Either your Toast API access can only read (sending changes needs a Toast integration with employee write access, labor.employees:write), or this restaurant isn't allowed for these credentials. Ask Toast about it, or make the change in Toast.";
     return null;
   },
 };
@@ -228,7 +243,9 @@ const toastProvider: EmployeeProvider = {
     const all = await listToastEmployees(site.id, creds);
     const seen = new Set(all.map((e) => e.guid));
     const elsewhere: RemotePerson[] = [];
-    for (const id of linkedIds.filter((x) => !seen.has(x)).slice(0, 50)) {
+    const missing = linkedIds.filter((x) => !seen.has(x));
+    if (missing.length > 50) throw Object.assign(new Error(`${missing.length} linked people are no longer at this Toast restaurant. Check the restaurant GUID in Settings → Locations.`), { status: 502 });
+    for (const id of missing) {
       const e = await getToastEmployee(site.id, creds, id);
       if (e) elsewhere.push(toastRemote(e));
     }
@@ -478,6 +495,8 @@ const show = (v: string | boolean) => (typeof v === "boolean" ? (v ? "active" : 
 
 /** A create whose answer was lost is retried with the same key within this time (Square keeps keys at least this long). */
 const PENDING_REUSE_MS = 12 * 3600_000;
+/** Without an idempotency key (Toast), a lost create is never sent again this soon: the list may not show them yet. */
+const PENDING_HOLD_MS = 10 * 60_000;
 
 export async function publishSync(site: Site, p: EmployeeProvider, requested: PublishItem[], actor: { userId: string | null; userName: string; ip: string }): Promise<{ results: ApplyResult[]; stopped: string | null }> {
   const w = p.write;
@@ -529,11 +548,16 @@ export async function publishSync(site: Site, p: EmployeeProvider, requested: Pu
           const pend = cur.pendingCreate?.[p.id];
           everyone ??= await w.everyone(site);
           const looks = [app, ...(pend?.fields ? [pend.fields] : [])];
-          const twin = everyone.find((r) => looks.some((f) => (f.email && r.fields.email === f.email) || employeeKey(r.fields.name) === employeeKey(f.name)));
+          const twin = everyone.find((r) => looks.some((f) => (f.email && r.fields.email === f.email)
+            || [r.fields.name, ...(r.otherNames ?? [])].some((n) => employeeKey(n) === employeeKey(f.name))));
           if (twin) {
             fail(pend
               ? `It looks like ${name} was added to ${label} earlier, as ${twin.fields.name}. Use Sync to link them instead of adding them again.`
               : `${label} already has ${twin.fields.name}${twin.fields.active ? "" : " (inactive)"}${app.email && twin.fields.email === app.email ? " with the same email" : ""}. If that's ${name}, add them to this location in ${label}, then use Sync to link them.`);
+            continue;
+          }
+          if (!w.idempotentCreate && pend && Date.now() - Date.parse(pend.at) < PENDING_HOLD_MS) {
+            fail(`${label} didn't answer when ${name} was sent a few minutes ago, and may still add them. Wait a few minutes, then use Sync to check before sending again.`);
             continue;
           }
           // Same details as a recent send whose answer was lost: same key, so it can't add them twice.
@@ -547,7 +571,9 @@ export async function publishSync(site: Site, p: EmployeeProvider, requested: Pu
             if (fat) { stopped = fat; fail(fat); continue; }
             fail(w.refused(err)
               ? `${label} didn't add ${name}: ${err?.message ?? err}`
-              : `${label} didn't answer, so it isn't known whether ${name} was added. Send again to finish: they won't be added twice.`);
+              : w.idempotentCreate
+                ? `${label} didn't answer, so it isn't known whether ${name} was added. Send again to finish: they won't be added twice.`
+                : `${label} didn't answer, so it isn't known whether ${name} was added. In a few minutes, use Sync to check and link them before sending again.`);
             continue;
           }
           const saved = await saveLink(cur.id, created, SYNC_FIELD_LIST, true);
@@ -583,6 +609,13 @@ export async function publishSync(site: Site, p: EmployeeProvider, requested: Pu
         for (const f of fields) (changes as any)[f] = app[f];
         let updated: RemotePerson;
         try { updated = await w.update(site, item.externalId!, changes, now.firstName); } catch (err: any) {
+          if (err instanceof PartlySent) {
+            // Part went through: keep what the provider took, and say plainly what didn't.
+            const took = fields.filter((f) => err.partial.fields[f] === app[f]);
+            await saveLink(cur.id, err.partial, took, false);
+            fail(`${label} took the ${took.map((f) => FIELD_LABEL[f].toLowerCase()).join(", ") || "nothing"}; ${err.message}`);
+            continue;
+          }
           const fat = w.fatal(err);
           if (fat) { stopped = fat; fail(fat); continue; }
           fail(w.refused(err) ? `${label} didn't accept the change: ${err?.message ?? err}` : `${label} didn't answer. Use Sync to check what it has, then send again.`);

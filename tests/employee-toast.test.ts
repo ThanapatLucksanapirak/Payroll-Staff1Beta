@@ -20,7 +20,7 @@ type TE = { guid: string; firstName: string; lastName: string; chosenName?: stri
 let staff: TE[] = [];
 let logins = 0;
 let n = 0;
-let mode: "ok" | "read-only" | "lose-create" = "ok";
+let mode: "ok" | "read-only" | "lose-create" | "refuse-archive" | "refuse-rename" = "ok";
 const writes: { method: string; path: string; body: any }[] = [];
 const realFetch = globalThis.fetch;
 const json = (b: unknown, status = 200) => new Response(JSON.stringify(b), { status, headers: { "Content-Type": "application/json" } });
@@ -50,8 +50,9 @@ async function stubToast(url: string, init?: RequestInit): Promise<Response | nu
   if (m) {
     const e = staff.find((x) => x.guid === decodeURIComponent(m[1]));
     if (!e) return json({ message: "not found" }, 404);
-    if (method === "PATCH") { Object.assign(e, { firstName: body.firstName ?? e.firstName, lastName: body.lastName ?? e.lastName }); return json(e); }
-    if (method === "DELETE") { e.deleted = true; return json(e); }
+    if (method === "PATCH" && mode === "refuse-rename") return json({ message: "Invalid name" }, 400);
+    if (method === "PATCH") { Object.assign(e, { firstName: body.firstName ?? e.firstName, chosenName: body.chosenName ?? e.chosenName, lastName: body.lastName ?? e.lastName }); return json(e); }
+    if (method === "DELETE") { if (mode === "refuse-archive") return json({ message: "Employee has an open time entry" }, 400); e.deleted = true; return json(e); }
     if (method === "PUT" && m[2]) { e.deleted = false; return json(e); }
     return json(e);
   }
@@ -74,6 +75,14 @@ const employees = async () => (await call("GET", `${S()}/employees`)).body as an
 const emp = async (name: string) => (await employees()).find((e) => e.name === name);
 const rowOf = (pv: any, employeeId: string) => pv.items.find((i: any) => i.employeeId === employeeId);
 const te = (guid: string) => staff.find((x) => x.guid === guid)!;
+async function settingsLike(prefix: string) {
+  const store = await (await import("../server/db")).db();
+  return (await store.allSettings()).filter((s) => s.key.startsWith(prefix));
+}
+async function dropToken() {
+  const store = await (await import("../server/db")).db();
+  for (const s of [...await settingsLike("toast_token:"), ...await settingsLike("toast_logins:")]) await store.deleteSetting(s.key);
+}
 
 before(async () => {
   globalThis.fetch = (async (input: any, init?: RequestInit) => (await stubToast(String(input?.url ?? input), init)) ?? realFetch(input, init)) as typeof fetch;
@@ -135,7 +144,30 @@ describe("Toast connection", () => {
     await preview(); await preview(); await preview();
     assert.equal(logins, before, "the saved token is reused");
     const { isSecretSetting } = await import("../server/offsite");
-    assert.ok(isSecretSetting(`toast:${siteId}`) && isSecretSetting(`toast_token:${siteId}`), "never in offsite copies");
+    const tk = await settingsLike("toast_token:");
+    assert.equal(tk.length, 1);
+    assert.ok(isSecretSetting(`toast:${siteId}`) && isSecretSetting(tk[0].key), "never in offsite copies");
+  });
+
+  test("callers at the same moment share one sign-in", async () => {
+    await dropToken();
+    const before = logins;
+    const all = await Promise.all(Array.from({ length: 5 }, () => call("POST", `${S()}/employee-sync/toast/preview`)));
+    assert.ok(all.every((r) => r.status === 200), JSON.stringify(all.map((r) => r.status)));
+    assert.equal(logins - before, 1);
+  });
+
+  test("saving the connection again reuses the token, and a typo doesn't break the working one", async () => {
+    const before = logins;
+    assert.equal((await call("PUT", `${S()}/toast`, { clientId: "client-1", clientSecret: "secret-ok", restaurantGuid: GUID })).status, 200);
+    assert.equal(logins, before, "same client and secret: no new sign-in");
+    const bad = await call("PUT", `${S()}/toast`, { clientId: "client-1", clientSecret: "secret-typo", restaurantGuid: GUID });
+    assert.equal(bad.status, 400);
+    assert.equal(logins, before + 1, "the wrong secret is tried, not waved through on the good token");
+    await preview();
+    assert.equal(logins, before + 1, "the working connection still uses its token");
+    const count = JSON.parse((await settingsLike("toast_logins:"))[0].value) as number[];
+    assert.equal(count.filter((t) => Date.now() - t < 3600_000).length, 1, "a refused sign-in made no token, so it isn't counted");
   });
 });
 
@@ -162,13 +194,70 @@ describe("Toast import and publish", () => {
     assert.equal(writes.length, 0);
     r = await publish([{ key: row.key, fingerprint: row.fingerprint, action: "update", fields: ["name"] }]);
     assert.ok(r.body.results[0].ok, JSON.stringify(r.body));
-    assert.deepEqual(writes[0], { method: "PATCH", path: "/labor/v1/employees/g-ana", body: { firstName: "Ana", lastName: "Ruiz Diaz" } });
+    assert.deepEqual(writes[0], { method: "PATCH", path: "/labor/v1/employees/g-ana", body: { lastName: "Ruiz Diaz" } }, "the legal first name in Toast is left alone");
     const cy = await emp("Cy Cook");
     assert.equal((await call("PUT", `${S()}/employees/${cy.id}`, { active: false })).status, 200);
     row = rowOf(await preview(), cy.id);
     r = await publish([{ key: row.key, fingerprint: row.fingerprint, action: "update", fields: ["active"] }]);
     assert.ok(r.body.results[0].ok, JSON.stringify(r.body));
     assert.equal(te("g-cy").deleted, true);
+  });
+
+  test("a chosen name in Toast matches the app, and a rename keeps Toast's legal first name", async () => {
+    staff.push({ guid: "g-jon", firstName: "Jonathan", chosenName: "Jon", lastName: "Smith" }, { guid: "g-liz", firstName: "Elizabeth", chosenName: "Liz", lastName: "Park" });
+    assert.equal((await call("POST", `${S()}/employees`, { name: "Jon Smith" })).status, 200);
+    assert.equal((await call("POST", `${S()}/employees`, { name: "Elizabeth Park" })).status, 200);
+    const pv = await preview();
+    const jon = pv.items.find((i: any) => i.key === "r:g-jon"), liz = pv.items.find((i: any) => i.key === "r:g-liz");
+    assert.equal(jon.kind, "match", "matched by the name they go by");
+    assert.equal(jon.remote.name, "Jon Smith");
+    assert.equal(liz.kind, "match", "matched by the legal name too");
+    const r = await apply([{ key: jon.key, fingerprint: jon.fingerprint, action: "link" }]);
+    assert.ok(r.body.results[0].ok, JSON.stringify(r.body));
+    const j = await emp("Jon Smith");
+    assert.equal((await call("PUT", `${S()}/employees/${j.id}`, { name: "Johnny Smith" })).status, 200);
+    const row = rowOf(await preview(), j.id);
+    writes.length = 0;
+    const p = await publish([{ key: row.key, fingerprint: row.fingerprint, action: "update", fields: ["name"] }]);
+    assert.ok(p.body.results[0].ok, JSON.stringify(p.body));
+    assert.deepEqual(writes[0].body, { lastName: "Smith", chosenName: "Johnny" });
+    assert.equal(te("g-jon").firstName, "Jonathan");
+  });
+
+  test("a refused archive changes nothing in Toast, not even the name sent with it", async () => {
+    const j = await emp("Johnny Smith");
+    assert.equal((await call("PUT", `${S()}/employees/${j.id}`, { name: "Johnny Smithers", active: false })).status, 200);
+    const row = rowOf(await preview(), j.id);
+    writes.length = 0;
+    mode = "refuse-archive";
+    const p = await publish([{ key: row.key, fingerprint: row.fingerprint, action: "update", fields: ["name", "active"] }]);
+    mode = "ok";
+    assert.equal(p.body.results[0].ok, false);
+    assert.match(p.body.results[0].message, /open time entry/);
+    assert.equal(writes.filter((w) => w.method === "PATCH").length, 0);
+    assert.equal(te("g-jon").lastName, "Smith");
+    // Status taken but the name refused: says exactly that, and keeps the status as agreed.
+    const row2 = rowOf(await preview(), j.id);
+    mode = "refuse-rename";
+    const p2 = await publish([{ key: row2.key, fingerprint: row2.fingerprint, action: "update", fields: ["name", "active"] }]);
+    mode = "ok";
+    assert.equal(p2.body.results[0].ok, false);
+    assert.match(p2.body.results[0].message, /took the status; the name wasn't: .*Invalid name/);
+    assert.equal(te("g-jon").deleted, true);
+    const after = rowOf(await preview(), j.id);
+    assert.deepEqual(after.diffs.filter((d: any) => d.state !== "same").map((d: any) => [d.field, d.state]), [["name", "outgoing"]]);
+    assert.equal((await call("PUT", `${S()}/employees/${j.id}`, { name: "Johnny Smith", active: true })).status, 200);
+  });
+
+  test("phones: split by country code for Toast, and a bare US number reads as +1", async () => {
+    const { toastPhone } = await import("../server/toast");
+    assert.deepEqual(toastPhone("+44 7700 900123"), { phoneNumber: "7700900123", phoneNumberCountryCode: "44" });
+    assert.deepEqual(toastPhone("+1 (555) 010-2000"), { phoneNumber: "5550102000", phoneNumberCountryCode: "1" });
+    assert.equal(toastPhone("+61 412 345 678"), null);
+    assert.equal(toastPhone("5550102000"), null);
+    staff.push({ guid: "g-pat", firstName: "Pat", lastName: "Bare", phoneNumber: "555-010-3000" });
+    const pat = (await preview()).items.find((i: any) => i.key === "r:g-pat");
+    assert.equal(pat.remote.phone, "+15550103000");
   });
 
   test("read-only Toast access stops the run with one message", async () => {
@@ -204,7 +293,7 @@ describe("Toast import and publish", () => {
     const { db } = await import("../server/db");
     const store = await db();
     assert.equal(await store.getSetting(`toast:${siteId}`), null);
-    assert.equal(await store.getSetting(`toast_token:${siteId}`), null);
+    assert.deepEqual(await settingsLike("toast_token:"), [], "no other location uses this client, so its token goes too");
     assert.equal((await call("POST", `${S()}/employee-sync/toast/preview`)).status, 400);
   });
 });

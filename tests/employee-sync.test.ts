@@ -184,7 +184,9 @@ describe("sync endpoints", () => {
     const r = await call("POST", `${S()}/employee-sync/square/preview`);
     assert.equal(r.status, 400);
     assert.match(r.body.error, /Connect Square/);
-    assert.equal((await call("POST", `${S()}/employee-sync/toast/preview`)).status, 404);
+    const t = await call("POST", `${S()}/employee-sync/toast/preview`);
+    assert.equal(t.status, 400);
+    assert.match(t.body.error, /Connect Toast/);
   });
 
   test("connect and set up: an app employee and a Square team", async () => {
