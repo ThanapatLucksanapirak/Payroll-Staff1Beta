@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import jpeg from "jpeg-js";
-import { checkFaceJpeg, faceLimits, loadFaceModel, FACE_MIN_SCORE } from "../server/faceCheck";
+import { checkFaceJpeg, faceLimits, loadFaceModel, pinCheckMsForTest, FACE_MIN_SCORE } from "../server/faceCheck";
 import { detectionSize } from "../server/faceDetect";
 
 const fixture = (f: string) => fs.readFileSync(path.join(import.meta.dirname, "fixtures", f));
@@ -20,23 +20,26 @@ test("face check: too many waiting answers busy, a slow check answers unavailabl
   await loadFaceModel();
   const saved = { ...faceLimits };
   try {
+    // The pace estimate is pinned so a busy machine can't change the answers.
+    pinCheckMsForTest(400);
     faceLimits.maxWaiting = 3;
     const all = await Promise.all(Array.from({ length: 6 }, () => checkFaceJpeg(fixture("face.jpg"))));
     assert.equal(all.filter((v) => v.ok).length, 3);
     assert.equal(all.filter((v) => !v.ok && v.reason === "busy").length, 3);
     Object.assign(faceLimits, saved);
-    // Each check takes about 0.3 s: with a limit of 2.5 checks the first passes, and the ones that
-    // would wait behind it (with room to spare) are told "busy" at once instead of timing out.
-    const t0 = Date.now();
-    await checkFaceJpeg(fixture("face.jpg"));
-    faceLimits.timeoutMs = Math.round((Date.now() - t0) * 2.5);
+    // With checks taken to need 10 s and a 25 s limit, the first fits (15 s with room to spare)
+    // and each one that would wait behind it (30 s or more) is told "busy" at once instead of timing out.
+    pinCheckMsForTest(10_000);
+    faceLimits.timeoutMs = 25_000;
     const slow = await Promise.all(Array.from({ length: 4 }, () => checkFaceJpeg(fixture("face.jpg"))));
     assert.equal(slow[0].ok, true);
     assert.deepEqual(slow.slice(1), [{ ok: false, reason: "busy" }, { ok: false, reason: "busy" }, { ok: false, reason: "busy" }]);
+    pinCheckMsForTest(null);
     Object.assign(faceLimits, saved);
     // The queue recovers: the next check works normally
     assert.equal((await checkFaceJpeg(fixture("face.jpg"))).ok, true);
   } finally {
+    pinCheckMsForTest(null);
     Object.assign(faceLimits, saved);
   }
 });

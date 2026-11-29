@@ -181,8 +181,8 @@ export function PublishDialog({ siteId, status, onClose }: { siteId: string; sta
     <Dialog open onOpenChange={(o) => !o && !busy && onClose()}>
       <DialogContent className="max-h-[100dvh] max-w-2xl grid-rows-[auto_minmax(0,1fr)_auto] max-sm:top-0 max-sm:h-[100dvh] max-sm:w-full max-sm:max-w-none max-sm:translate-y-0 max-sm:rounded-none sm:max-h-[90dvh]" data-testid="dialog-publish">
         <DialogHeader>
-          <DialogTitle>Send changes to {label}</DialogTitle>
-          <DialogDescription>Choose what to send. {label} is only changed when you confirm.</DialogDescription>
+          <DialogTitle>{results ? `Sent to ${label}` : `Send changes to ${label}`}</DialogTitle>
+          <DialogDescription>{results ? `Here is what happened. Nothing you left unticked was sent.` : `Choose what to send. ${label} is only changed when you confirm.`}</DialogDescription>
         </DialogHeader>
         <div className="-mx-1 min-h-0 overflow-y-auto px-1">{body}</div>
         <DialogFooter>
