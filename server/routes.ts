@@ -39,6 +39,7 @@ import { TWO_FACTOR_PUBLIC, registerTwoFactorRoutes } from "./twofactor";
 import { registerOffsiteRoutes } from "./offsite";
 import { registerPortalAdminRoutes, registerPortalRoutes } from "./portal";
 import { registerEmployeeSyncRoutes, squareNames } from "./employeeSync";
+import { isToastSecret, registerToastRoutes } from "./toast";
 import { registerEmailRoutes } from "./email";
 import { registerGoogleEmailRoutes } from "./emailGoogle";
 import { registerShareRoutes } from "./share";
@@ -197,7 +198,7 @@ async function restoreChecked(body: z.infer<typeof restoreSchema>, punches: Punc
   const isSquareToken = (k: string) => k.startsWith("square_token:") || k === "square_access_token";
   const fileHasSquare = body.settings.some((x) => isSquareToken(x.key));
   // Paired kiosk devices always stay as they are now, so a restore can't bring back a removed device.
-  const keepSetting = (k: string) => k === "password_hash" || k === USERS_KEY || k === "revoked_sessions" || k === "kiosk_devices" || k.startsWith(AUDIT_PREFIX) || k.startsWith("kiosk_manager_pin:") || k.startsWith("email:") || (isSquareToken(k) && !fileHasSquare) || NEVER_BACKED_UP(k);
+  const keepSetting = (k: string) => k === "password_hash" || k === USERS_KEY || k === "revoked_sessions" || k === "kiosk_devices" || k.startsWith(AUDIT_PREFIX) || k.startsWith("kiosk_manager_pin:") || k.startsWith("email:") || (isSquareToken(k) && !fileHasSquare) || isToastSecret(k) || k.startsWith("toast_logins:") || NEVER_BACKED_UP(k);
   // A file downloaded by an admin has its employee PINs withheld: keep today's.
   // Anyone whose PIN can't be kept (gone since, or the location's PIN salt changed) is named in the reply.
   const pinsCleared: string[] = [];
@@ -634,7 +635,7 @@ export function registerRoutes(app: Express) {
     const includeSecrets = req.query.secrets === "1";
     if (includeSecrets && currentUser(res)?.role !== "owner") return res.status(403).json({ error: "Only an owner can include sign-in details (password hashes and two-factor secrets) in a backup." });
     const store = await db();
-    const secret = (k: string) => k === "password_hash" || k === USERS_KEY || k.startsWith("square_token:") || k.startsWith("kiosk_manager_pin:") || k === "square_access_token" || k.startsWith("email:");
+    const secret = (k: string) => k === "password_hash" || k === USERS_KEY || k.startsWith("square_token:") || isToastSecret(k) || k.startsWith("kiosk_manager_pin:") || k === "square_access_token" || k.startsWith("email:");
     const all = await store.allSettings();
     const timesheets = await store.allTimesheets();
     // Punches are read a page at a time where the store can (the biggest list).
@@ -690,6 +691,10 @@ export function registerRoutes(app: Express) {
   registerFaceRoutes(app); // face recognition: consent, reference photos, photo gallery
   registerPortalAdminRoutes(app); // employee portal on/off per location
   registerEmployeeSyncRoutes(app); // Employees → Sync: bring people in from Square / Toast
+  registerToastRoutes(app, {
+    siteExists: async (id) => !!(await settings.getSite(id)),
+    audit: (req, res, action, detail) => auditEntry({ ...actorOf(req, res), action, target: `site:${String(req.params.id)}`, detail }),
+  }); // Toast connection per location (Settings → Locations)
 
   // ── Errors ──────────────────────────────────────────────────────────────────
   app.use("/api", (_req: Request, res: Response) => res.status(404).json({ error: "Not found." }));

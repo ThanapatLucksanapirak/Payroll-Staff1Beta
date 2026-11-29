@@ -23,6 +23,7 @@ import * as settings from "./settings";
 import { type StoredEmployee, listEmployees, mutateDirectory, nameSuggestions } from "./employees";
 import { type SquareTeamMember, type TeamMemberChanges, SquareError, createTeamMember, getTeamMember, listTeamMembers, updateTeamMember } from "./square";
 import { maintenanceActive } from "./maintenance";
+import { type ToastEmployee, ToastError, createToastEmployee, getToastCreds, getToastEmployee, listToastEmployees, renameToastEmployee, setToastEmployeeActive } from "./toast";
 import { actorOf, audit } from "./audit";
 import { db } from "./db";
 
@@ -33,7 +34,7 @@ export interface EmployeeProvider {
   id: SyncProvider;
   status(site: Site): Promise<ProviderStatus>;
   /** Where links are made: the Square location / Toast restaurant this app location is tied to. */
-  scope(site: Site): string;
+  scope(site: Site): Promise<string>;
   /**
    * Everyone at that scope (`people`), and linked people no longer listed there but
    * still known to the provider (`elsewhere`, looked up one by one). `skipped` says
@@ -54,6 +55,10 @@ export interface EmployeeWriter {
   update(site: Site, externalId: string, changes: Partial<SyncFields>, firstName?: string): Promise<RemotePerson>;
   /** Why the provider can't take this phone number, or null. */
   phoneProblem?(phone: string): string | null;
+  /** Fields an update can change (others: "change it in <provider>"). */
+  writable: SyncField[];
+  /** Creates carry an idempotency key, so a lost answer can be retried safely with it. */
+  idempotentCreate: boolean;
   /** True when the provider definitely refused (nothing was written); false when the outcome is unknown. */
   refused(err: unknown): boolean;
   /** A problem with the connection itself (token, permission): stop the whole run. */
@@ -102,6 +107,8 @@ const squareWriter: EmployeeWriter = {
     if (c.active !== undefined) changes.active = c.active;
     return squareRemote(await updateTeamMember(await squareToken(site), id, changes));
   },
+  writable: ["name", "email", "phone", "active"],
+  idempotentCreate: true,
   // Square wants E.164 (+ and the country code).
   phoneProblem: (phone) => (phone && !phone.startsWith("+") ? `Square needs the phone with its country code, like +1 555 010 2000. Change the phone here first.` : null),
   refused: (err) => err instanceof SquareError && typeof err.httpStatus === "number" && err.httpStatus < 500,
@@ -125,7 +132,7 @@ const squareProvider: EmployeeProvider = {
     if (!site.squareLocationId) return { ...base, ready: false, message: "Pick this location's Square location in Settings → Locations." };
     return { ...base, ready: true, message: null };
   },
-  scope: (site) => site.squareLocationId,
+  scope: async (site) => site.squareLocationId,
   async list(site, linkedIds) {
     const token = await settings.getSquareToken(site.id);
     if (!token) throw Object.assign(new Error("Connect Square for this location in Settings → Locations."), { status: 400 });
@@ -154,7 +161,91 @@ const squareProvider: EmployeeProvider = {
 };
 const toRemote = squareRemote;
 
-export const providers: Partial<Record<SyncProvider, EmployeeProvider>> = { square: squareProvider };
+// ── Toast ─────────────────────────────────────────────────────────────────────
+async function toastCreds(site: Site) {
+  const c = await getToastCreds(site.id);
+  if (!c) throw Object.assign(new Error("Connect Toast for this location in Settings → Locations."), { status: 400 });
+  return c;
+}
+function toastRemote(e: ToastEmployee): RemotePerson {
+  return {
+    externalId: e.guid,
+    fields: normFields({ name: joinName(e.firstName, e.lastName), email: e.email, phone: e.phone, active: !e.deleted }),
+    updatedAt: e.modifiedDate,
+    readOnly: null,
+  };
+}
+const toastWriter: EmployeeWriter = {
+  async get(site, guid) {
+    const e = await getToastEmployee(site.id, await toastCreds(site), guid);
+    return e ? { person: toastRemote(e), sharedElsewhere: false, firstName: e.firstName } : null;
+  },
+  async everyone(site) {
+    return (await listToastEmployees(site.id, await toastCreds(site))).map(toastRemote);
+  },
+  async create(site, f) {
+    const { given, family } = splitName(f.name);
+    return toastRemote(await createToastEmployee(site.id, await toastCreds(site), { firstName: given, lastName: family, email: f.email, phone: f.phone }));
+  },
+  async update(site, guid, c, firstName) {
+    const creds = await toastCreds(site);
+    let e: ToastEmployee | null = null;
+    if (c.name !== undefined) {
+      const first = (firstName ?? "").trim().replace(/\s+/g, " ");
+      const { given, family } = first && c.name.startsWith(`${first} `) && c.name.length > first.length + 1
+        ? { given: first, family: c.name.slice(first.length + 1) }
+        : splitName(c.name);
+      e = await renameToastEmployee(site.id, creds, guid, { firstName: given, lastName: family });
+    }
+    if (c.active !== undefined) e = await setToastEmployeeActive(site.id, creds, guid, c.active);
+    if (!e) { e = await getToastEmployee(site.id, creds, guid); if (!e) throw new ToastError("Toast no longer has this employee."); }
+    return toastRemote(e);
+  },
+  phoneProblem: () => null,
+  // Toast's API changes names and archives; email and phone are changed in Toast.
+  writable: ["name", "active"],
+  idempotentCreate: false,
+  refused: (err) => err instanceof ToastError && typeof err.httpStatus === "number" && err.httpStatus < 500,
+  fatal(err) {
+    if (!(err instanceof ToastError)) return null;
+    if (err.code === "UNAUTHORIZED") return err.message;
+    if (err.code === "FORBIDDEN") return "Your Toast API access can only read. Sending changes needs a Toast integration with employee write access (labor.employees:write). Ask Toast about it, or make the change in Toast.";
+    return null;
+  },
+};
+
+const toastProvider: EmployeeProvider = {
+  id: "toast",
+  async status(site) {
+    const c = await getToastCreds(site.id);
+    const base = { provider: "toast" as const, label: "Toast", connected: !!c, scopeName: c ? `restaurant ${c.restaurantGuid.slice(0, 8)}…` : "" };
+    if (!c) return { ...base, ready: false, message: "Connect Toast for this location in Settings → Locations." };
+    return { ...base, ready: true, message: null };
+  },
+  scope: async (site) => (await getToastCreds(site.id))?.restaurantGuid.toLowerCase() ?? "",
+  async list(site, linkedIds) {
+    const creds = await toastCreds(site);
+    const all = await listToastEmployees(site.id, creds);
+    const seen = new Set(all.map((e) => e.guid));
+    const elsewhere: RemotePerson[] = [];
+    for (const id of linkedIds.filter((x) => !seen.has(x)).slice(0, 50)) {
+      const e = await getToastEmployee(site.id, creds, id);
+      if (e) elsewhere.push(toastRemote(e));
+    }
+    const skipped: string[] = [];
+    const people: RemotePerson[] = [];
+    for (const e of all) {
+      const r = toastRemote(e);
+      if (!r.fields.name) { skipped.push(`A Toast employee with no name (${e.guid})`); continue; }
+      if (r.fields.name.length > 80) { skipped.push(`${r.fields.name.slice(0, 40)}…: the name is longer than 80 characters`); continue; }
+      people.push(r);
+    }
+    return { people, elsewhere, skipped };
+  },
+  write: toastWriter,
+};
+
+export const providers: Partial<Record<SyncProvider, EmployeeProvider>> = { square: squareProvider, toast: toastProvider };
 export function getProvider(id: string): EmployeeProvider {
   const p = Object.hasOwn(providers, id) ? (providers as Record<string, EmployeeProvider | undefined>)[id] : undefined;
   if (!p) throw Object.assign(new Error(`${PROVIDER_LABEL[id as SyncProvider] ?? "That service"} isn't available yet.`), { status: 404 });
@@ -173,7 +264,7 @@ const linkFor = (e: StoredEmployee, p: EmployeeProvider, scope: string): SyncLin
 async function snapshot(site: Site, p: EmployeeProvider): Promise<Preview> {
   const status = await p.status(site);
   if (!status.ready) throw Object.assign(new Error(status.message ?? `${status.label} isn't ready.`), { status: 400 });
-  const scope = p.scope(site);
+  const scope = (await p.scope(site));
   const employees = await listEmployees(site.id);
   // A link made under another Square location / Toast restaurant isn't a link here, but
   // it still says who this person was: matched first, so they aren't added twice.
@@ -260,7 +351,7 @@ export async function applySync(site: Site, p: EmployeeProvider, requested: Appl
     const epoch = maintenanceEpoch();
     const fresh = await snapshot(site, p);
     const byKey = new Map(fresh.items.map((i) => [i.key, i]));
-    const scope = p.scope(site);
+    const scope = (await p.scope(site));
     const label = PROVIDER_LABEL[p.id];
     const { openShift } = await import("./punches");
     const now = new Date().toISOString();
@@ -400,7 +491,7 @@ export async function publishSync(site: Site, p: EmployeeProvider, requested: Pu
   try {
     const fresh = await snapshot(site, p);
     const byKey = new Map(fresh.items.map((i) => [i.key, i]));
-    const scope = p.scope(site);
+    const scope = (await p.scope(site));
     let everyone: RemotePerson[] | null = null;
     const seen = new Set<string>();
 
@@ -446,7 +537,7 @@ export async function publishSync(site: Site, p: EmployeeProvider, requested: Pu
             continue;
           }
           // Same details as a recent send whose answer was lost: same key, so it can't add them twice.
-          const reuse = !!pend && Date.now() - Date.parse(pend.at) < PENDING_REUSE_MS && JSON.stringify(pend.fields ?? null) === JSON.stringify(app);
+          const reuse = w.idempotentCreate && !!pend && Date.now() - Date.parse(pend.at) < PENDING_REUSE_MS && JSON.stringify(pend.fields ?? null) === JSON.stringify(app);
           const key = reuse ? pend!.key : randomUUID();
           if (!reuse && !(await setPending(cur.id, { key, at: new Date().toISOString(), fields: app }))) { fail("This person is no longer in the list."); continue; }
           let created: RemotePerson;
@@ -475,6 +566,8 @@ export async function publishSync(site: Site, p: EmployeeProvider, requested: Pu
         const diffs = new Map(item.diffs.map((d) => [d.field, d]));
         const bad = fields.find((f) => !["outgoing", "conflict", "differs"].includes(diffs.get(f)?.state ?? ""));
         if (bad) { fail(`The ${FIELD_LABEL[bad].toLowerCase()} has nothing to send.`); continue; }
+        const unwritable = fields.find((f) => !w.writable.includes(f));
+        if (unwritable) { fail(`${label} doesn't let apps change the ${FIELD_LABEL[unwritable].toLowerCase()}. Change it in ${label}.`); continue; }
         // Emptying a value in the provider only when the person asked for exactly that.
         const blank = fields.find((f) => f !== "active" && app[f] === "" && item.remote![f] !== "" && !(req.clear as string[]).includes(f));
         if (blank) { fail(`The ${FIELD_LABEL[blank].toLowerCase()} is empty here. Tick "Clear in ${label}" to remove it there, or use Sync to take ${label}'s.`); continue; }

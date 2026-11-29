@@ -106,7 +106,7 @@ export function failing(cfg: OffsiteConfig, st: OffsiteStatus): { target: Target
 /** Settings left out of offsite copies (restore never uses them). */
 export const isSecretSetting = (k: string) =>
   k === "password_hash" || k === "users" || k === "square_access_token" || k.startsWith("square_token:") ||
-  k.startsWith("kiosk_manager_pin:") || k.startsWith("offsite:") || k.startsWith("email:");
+  k.startsWith("kiosk_manager_pin:") || k.startsWith("offsite:") || k.startsWith("email:") || k.startsWith("toast:") || k.startsWith("toast_token:");
 
 /** A backup export without secrets, gzipped. */
 export function sanitizedExport(file: string): Buffer {

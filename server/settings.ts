@@ -98,6 +98,7 @@ export async function deleteSite(id: string): Promise<void> {
   if (used) throw Object.assign(new Error("This location still has saved timesheets. Move or delete them first, or archive the location instead."), { status: 409 });
   await saveSites(sites.filter((s) => s.id !== id));
   await store.deleteSetting(K.square(id)).catch(() => undefined);
+  for (const k of [`toast:${id}`, `toast_token:${id}`, `toast_logins:${id}`]) await store.deleteSetting(k).catch(() => undefined);
   await store.deleteSetting(K.wages(id)).catch(() => undefined);
   const cats = await getCategories();
   if (cats.some((x) => x.siteId === id)) await saveCategories(cats.filter((x) => x.siteId !== id));
