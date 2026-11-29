@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Archive, Check, Link2, Loader2, Plus, Trash2, Unlink } from "lucide-react";
 import type { Site } from "@shared/schema";
 import { DEFAULT_RULES } from "@shared/schema";
@@ -153,6 +154,8 @@ function SiteEditor({ site, onDeleted, onDirtyChange }: { site: Site; onDeleted:
 
       <SquareSection site={site} draft={draft} onChange={setDraft} />
 
+      <ToastSection site={site} />
+
       <TimeClockSection site={site} draft={draft} onChange={setDraft} />
 
       <div className={cn("z-10 -mx-1 flex items-center justify-end gap-2 rounded-xl border px-3 py-2.5 transition-shadow duration-200", dirty ? "glass sticky bottom-[calc(3.5rem+env(safe-area-inset-bottom))] border-border/70 shadow-float md:bottom-4" : "border-transparent")} data-testid="bar-save">
@@ -225,6 +228,82 @@ function SquareSection({ site, draft, onChange }: { site: Site; draft: Site; onC
             <Input type="password" autoComplete="off" value={token} onChange={(e) => setToken(e.target.value)} placeholder="EAAA…" data-testid="input-square-token" />
           </Field>
           <Button type="submit" disabled={token.trim().length < 10 || busy} className="mb-5" data-testid="button-square-connect">{busy && <Loader2 className="animate-spin" />}Connect</Button>
+        </form>
+      )}
+    </Section>
+  );
+}
+
+type ToastStatus = { connected: false } | { connected: true; restaurantGuid: string; host: string; clientId: string };
+
+function ToastSection({ site }: { site: Site }) {
+  const { toast } = useToast();
+  const confirm = useConfirm();
+  const qc = useQueryClient();
+  const statusKey = ["/api/sites", site.id, "toast"];
+  const q = useQuery<ToastStatus>({ queryKey: statusKey });
+  const connected = q.data?.connected === true;
+  const [clientId, setClientId] = useState("");
+  const [clientSecret, setClientSecret] = useState("");
+  const [guid, setGuid] = useState("");
+  const [host, setHost] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const refreshAll = () => Promise.all([
+    qc.invalidateQueries({ queryKey: statusKey }),
+    qc.invalidateQueries({ queryKey: ["/api/sites", site.id, "employee-sync"] }),
+  ]);
+
+  const connect = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const body: Record<string, string> = { clientId: clientId.trim(), clientSecret: clientSecret.trim(), restaurantGuid: guid.trim() };
+      if (host.trim()) body.host = host.trim();
+      const r = await api<{ connected: true; employees: number }>("PUT", `/api/sites/${site.id}/toast`, body);
+      setClientId(""); setClientSecret(""); setGuid(""); setHost("");
+      await refreshAll();
+      toast({ title: "Toast connected", description: `${r.employees} employee${r.employees === 1 ? "" : "s"} found.` });
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally { setBusy(false); }
+  };
+  const disconnect = async () => {
+    if (!(await confirm({ title: "Disconnect Toast?", description: "Linked employees stay in the app; syncing with Toast stops until you connect again.", confirmLabel: "Disconnect", destructive: true }))) return;
+    try {
+      await api("DELETE", `/api/sites/${site.id}/toast`);
+      await refreshAll();
+      toast({ title: "Toast disconnected" });
+    } catch (e) {
+      toast({ title: "Couldn't disconnect Toast", description: errorMessage(e), variant: "destructive" });
+    }
+  };
+
+  const ready = clientId.trim() && clientSecret.trim() && guid.trim();
+  return (
+    <Section title="Toast" description="Bring employees in from Toast for this location." actions={connected ? <Badge variant="success"><Link2 />Connected</Badge> : <Badge variant="secondary">Not connected</Badge>}>
+      {q.data?.connected ? (
+        <div className="flex flex-wrap items-end gap-3">
+          <Field label="Restaurant GUID" className="min-w-0 flex-1 basis-56"><p className="truncate font-mono text-sm" title={q.data.restaurantGuid} data-testid="text-toast-guid">{q.data.restaurantGuid}</p></Field>
+          <Field label="Client ID" className="min-w-0 flex-1 basis-56"><p className="truncate text-sm" title={q.data.clientId} data-testid="text-toast-client-id">{q.data.clientId}</p></Field>
+          <Button variant="outline" className="mb-0.5 max-sm:h-10" onClick={disconnect} data-testid="button-toast-disconnect"><Unlink /> Disconnect</Button>
+        </div>
+      ) : q.isLoading ? (
+        <div className="flex h-9 items-center text-sm text-muted-foreground"><Loader2 className="mr-2 h-4 w-4 animate-spin" />Loading…</div>
+      ) : (
+        <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); if (ready) void connect(); }}>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="Client ID"><Input autoComplete="off" value={clientId} onChange={(e) => setClientId(e.target.value)} data-testid="input-toast-client-id" /></Field>
+            <Field label="Client secret"><Input type="password" autoComplete="off" value={clientSecret} onChange={(e) => setClientSecret(e.target.value)} data-testid="input-toast-client-secret" /></Field>
+            <Field label="Restaurant GUID" className="sm:col-span-2"><Input autoComplete="off" className="font-mono" value={guid} onChange={(e) => setGuid(e.target.value)} data-testid="input-toast-guid" /></Field>
+          </div>
+          <details className="group text-sm">
+            <summary className="cursor-pointer select-none py-1 text-xs font-medium text-muted-foreground">Advanced</summary>
+            <Field label="API host (optional)" className="mt-2 max-w-sm"><Input autoComplete="off" value={host} onChange={(e) => setHost(e.target.value)} placeholder="ws-api.toasttab.com" data-testid="input-toast-host" /></Field>
+          </details>
+          <p className="text-xs leading-snug text-muted-foreground">From Toast Web → Integrations → Toast API access. Standard (read-only) access is enough to bring employees in. Sending changes back to Toast needs write access to employees from Toast.</p>
+          {error && <p className="text-xs font-medium text-destructive" role="alert" data-testid="text-toast-error">{error}</p>}
+          <Button type="submit" disabled={!ready || busy} className="max-sm:h-10" data-testid="button-toast-connect">{busy && <Loader2 className="animate-spin" />}Connect Toast</Button>
         </form>
       )}
     </Section>

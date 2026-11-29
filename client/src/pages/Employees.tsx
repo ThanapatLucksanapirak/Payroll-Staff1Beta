@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "wouter";
 import { useQuery } from "@tanstack/react-query";
-import { AlertTriangle, Camera, Dices, Download, Eye, EyeOff, Images, KeyRound, Loader2, Pencil, Plus, RefreshCw, Search, Trash2, Upload, UserRound } from "lucide-react";
+import { AlertTriangle, Camera, ChevronDown, Dices, Download, Eye, EyeOff, Images, KeyRound, Loader2, Pencil, Plus, RefreshCw, Search, Trash2, Upload, UserRound } from "lucide-react";
 import { useApp } from "@/context/AppData";
 import { api, errorMessage, queryClient } from "@/lib/api";
 import { can, canEdit, isAdmin } from "@/lib/roles";
@@ -13,6 +13,7 @@ import { EmptyState } from "@/components/ui/empty-state";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Switch } from "@/components/ui/switch";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -56,10 +57,11 @@ export function EmployeesPage() {
   const q = useQuery<EmployeeRow[]>({ queryKey: key });
   const [editing, setEditing] = useState<EmployeeRow | "new" | null>(null);
   const [importing, setImporting] = useState(false);
-  const [syncing, setSyncing] = useState(false);
-  const [publishing, setPublishing] = useState(false);
+  const [syncing, setSyncing] = useState<SyncStatus | null>(null);
+  const [publishing, setPublishing] = useState<SyncStatus | null>(null);
   const syncQ = useQuery<{ providers: SyncStatus[] }>({ queryKey: ["/api/sites", site.id, "employee-sync"], enabled: admin });
-  const square = (syncQ.data?.providers ?? []).find((p) => p.provider === "square" && p.connected);
+  const providers = (syncQ.data?.providers ?? []).filter((p) => p.connected);
+  const publishable = providers.filter((p) => p.ready);
   const [search, setSearch] = useState("");
   const [showInactive, setShowInactive] = useState(false);
   // Owners can look up PINs (password re-entry; every look-up is logged).
@@ -132,8 +134,19 @@ export function EmployeesPage() {
             {owner && (pins
               ? <Button variant="ghost" onClick={() => setPins(null)} data-testid="button-hide-pins"><EyeOff /> Hide PINs</Button>
               : <Button variant="ghost" onClick={() => setAskPins(true)} data-testid="button-show-pins"><Eye /> Show PINs</Button>)}
-            {admin && square && <Button variant="outline" onClick={() => setSyncing(true)} data-testid="button-sync-employees"><RefreshCw /> Sync with {square.label}</Button>}
-            {isAdmin(app.user) && square?.ready && <Button variant="outline" onClick={() => setPublishing(true)} data-testid="button-publish-employees"><Upload /> Send to {square.label}</Button>}
+            {admin && providers.length === 1 && <Button variant="outline" onClick={() => setSyncing(providers[0]!)} data-testid="button-sync-employees"><RefreshCw /> Sync with {providers[0]!.label}</Button>}
+            {isAdmin(app.user) && providers.length === 1 && publishable.length === 1 && <Button variant="outline" onClick={() => setPublishing(publishable[0]!)} data-testid="button-publish-employees"><Upload /> Send to {publishable[0]!.label}</Button>}
+            {admin && providers.length > 1 && (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild><Button variant="outline" data-testid="button-sync-menu"><RefreshCw /> Sync<ChevronDown className="-mr-0.5 opacity-70" /></Button></DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  <DropdownMenuLabel>Bring employees in</DropdownMenuLabel>
+                  {providers.map((p) => <DropdownMenuItem key={p.provider} className="min-h-10" onSelect={() => setSyncing(p)} data-testid={`button-sync-${p.provider}`}>Sync with {p.label}</DropdownMenuItem>)}
+                  {isAdmin(app.user) && publishable.length > 0 && <DropdownMenuSeparator />}
+                  {isAdmin(app.user) && publishable.map((p) => <DropdownMenuItem key={p.provider} className="min-h-10" onSelect={() => setPublishing(p)} data-testid={`button-publish-${p.provider}`}>Send to {p.label}</DropdownMenuItem>)}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
             {admin && <Button variant="ghost" onClick={() => setImporting(true)} data-testid="button-import-employees"><Download /> Import names</Button>}
             {admin && <Button onClick={() => setEditing("new")} data-testid="button-add-employee"><Plus /> Add employee</Button>}
           </>
@@ -224,6 +237,7 @@ export function EmployeesPage() {
                   <p className="truncate text-xs text-muted-foreground">{e.role || "—"}</p>
                 </div>
                 {!e.active && <Badge variant="secondary">Inactive</Badge>}
+                {e.linked?.includes("toast") && <span className="hidden sm:contents"><Badge variant="secondary" data-testid={`badge-toast-${e.id}`}>Toast</Badge></span>}
                 {e.linked?.includes("square") && <span className="hidden sm:contents"><Badge variant="secondary" data-testid={`badge-square-${e.id}`}>Square</Badge></span>}
                 {seesPhotos && <span className="hidden sm:contents"><FaceBadge summary={faceOf.get(e.id)} /></span>}
                 {pins && e.hasPin ? (
@@ -249,8 +263,8 @@ export function EmployeesPage() {
       <YtdPanel siteId={site.id} siteName={site.name} />
 
       {editing && <EmployeeDialog siteId={site.id} employee={editing === "new" ? null : editing} onClose={() => setEditing(null)} />}
-      {syncing && square && <SyncDialog siteId={site.id} status={square} employees={q.data ?? []} onClose={() => setSyncing(false)} />}
-      {publishing && square && <PublishDialog siteId={site.id} status={square} onClose={() => setPublishing(false)} />}
+      {syncing && <SyncDialog siteId={site.id} status={syncing} employees={q.data ?? []} onClose={() => setSyncing(null)} />}
+      {publishing && <PublishDialog siteId={site.id} status={publishing} onClose={() => setPublishing(null)} />}
       {importing && <ImportNamesDialog siteId={site.id} onClose={() => setImporting(false)} />}
       {photosFor && <EmployeePhotosDialog siteId={site.id} employee={photosFor} tz={site.rules.timezone} canManage={admin} onClose={() => setPhotosFor(null)} />}
       {allPhotos && <SitePhotosDialog siteId={site.id} employees={q.data ?? []} tz={site.rules.timezone} onClose={() => setAllPhotos(false)} onOpenEmployee={(e) => { const row = (q.data ?? []).find((x) => x.id === e.id); if (row) { setAllPhotos(false); setPhotosFor(row); } }} />}
