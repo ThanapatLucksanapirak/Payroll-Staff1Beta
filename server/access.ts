@@ -112,6 +112,8 @@ const POLICY: Rule[] = [
   { method: "POST", path: /^\/sites\/[^/]+\/employee-pins\/generate$/, need: "admin", perm: "employees.manage", sites: fromParam },
   // Employees → Sync (bring people in from Square / Toast): the same as managing employees.
   { method: "GET", path: /^\/sites\/[^/]+\/employee-sync$/, need: "admin", perm: "employees.manage", sites: fromParam },
+  // Toast names → app names for linked people, so imported Toast hours land on the right person.
+  { method: "GET", path: /^\/sites\/[^/]+\/employee-sync\/toast\/names$/, need: "editor", perm: "timesheets.edit", sites: fromParam },
   { method: "POST", path: /^\/sites\/[^/]+\/employee-sync\/[^/]+\/(preview|apply)$/, need: "admin", perm: "employees.manage", sites: fromParam },
   // Sending changes to Square / Toast writes outside the app: owners and administrators only.
   { method: "POST", path: /^\/sites\/[^/]+\/employee-sync\/[^/]+\/publish$/, need: "admin", sites: fromParam },

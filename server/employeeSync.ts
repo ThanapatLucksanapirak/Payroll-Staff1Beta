@@ -704,6 +704,45 @@ export async function squareNames(site: Site): Promise<Map<string, string>> {
   return m;
 }
 
+/**
+ * Toast hours come in by file under the names Toast uses. For each person linked to
+ * Toast here, the names Toast has for them (chosen and legal) → the name used here.
+ * Names that would point at two different people are left out, never guessed.
+ */
+export async function toastNames(site: Site): Promise<{ names: Record<string, string>; unsure: Record<string, string[]> }> {
+  const scope = await toastProvider.scope(site);
+  if (!scope) return { names: {}, unsure: {} };
+  const linked = new Map<string, string>();
+  const everyone = await listEmployees(site.id);
+  // A Toast name that is someone else's name here stays as it is (two people, never guessed).
+  const names = new Set(everyone.map((e) => employeeKey(e.name)));
+  for (const e of everyone) {
+    const l = e.links?.toast;
+    if (l && l.scope === scope) linked.set(l.externalId, e.name);
+  }
+  if (!linked.size) return { names: {}, unsure: {} };
+  const out = new Map<string, string>();
+  const clash = new Set<string>();
+  // Names in a Toast file that could be either of two people here: the importer flags them.
+  const unsure = new Map<string, Set<string>>();
+  const byKey = new Map(everyone.map((e) => [employeeKey(e.name), e.name]));
+  for (const r of await toastWriter.everyone(site)) {
+    const app = linked.get(r.externalId);
+    if (!app) continue;
+    for (const n of [r.fields.name, ...(r.otherNames ?? [])]) {
+      const k = employeeKey(n);
+      if (!k) continue;
+      if (names.has(k)) {
+        if (byKey.get(k) !== app) unsure.set(k, new Set([...(unsure.get(k) ?? []), byKey.get(k)!, app]));
+        continue;
+      }
+      if (out.has(k) && out.get(k) !== app) clash.add(k); else out.set(k, app);
+    }
+  }
+  for (const k of clash) { unsure.set(k, new Set([...(unsure.get(k) ?? [])])); out.delete(k); }
+  return { names: Object.fromEntries(out), unsure: Object.fromEntries([...unsure].map(([k, v]) => [k, [...v]])) };
+}
+
 // ── Routes ────────────────────────────────────────────────────────────────────
 type Handler = (req: Request, res: Response) => Promise<unknown>;
 const h = (fn: Handler) => (req: Request, res: Response, next: NextFunction) => { fn(req, res).catch(next); };
@@ -728,6 +767,10 @@ export function registerEmployeeSyncRoutes(app: Express) {
   app.get("/api/sites/:siteId/employee-sync", h(async (req, res) => {
     const site = await siteOr404(req, res); if (!site) return;
     res.json({ providers: await Promise.all(SYNC_PROVIDERS.filter((id) => providers[id]).map((id) => providers[id]!.status(site))) });
+  }));
+  app.get("/api/sites/:siteId/employee-sync/toast/names", h(async (req, res) => {
+    const site = await siteOr404(req, res); if (!site) return;
+    try { res.setHeader("Cache-Control", "no-store"); res.json(await toastNames(site)); } catch (err) { providerError(res, err); }
   }));
   app.post("/api/sites/:siteId/employee-sync/:provider/preview", h(async (req, res) => {
     const site = await siteOr404(req, res); if (!site) return;

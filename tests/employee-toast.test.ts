@@ -301,6 +301,26 @@ describe("Toast import and publish", () => {
     assert.equal(staff.filter((x) => x.firstName === "Dee").length, 1, "never added twice");
   });
 
+  test("Toast hours files: names Toast uses map to the linked person's name here", async () => {
+    const { employeeKey } = await import("../shared/engine");
+    staff.push({ guid: "g-kim", firstName: "Kimberly", chosenName: "Kim", lastName: "Lee" });
+    assert.equal((await call("POST", `${S()}/employees`, { name: "Kim Lee" })).status, 200);
+    const kim = (await preview()).items.find((i: any) => i.key === "r:g-kim");
+    assert.equal(kim.kind, "match");
+    const r = await apply([{ key: kim.key, fingerprint: kim.fingerprint, action: "link" }]);
+    assert.ok(r.body.results[0].ok, JSON.stringify(r.body));
+    // Renamed here afterwards, and a different Kim Lee joins.
+    assert.equal((await call("PUT", `${S()}/employees/${(await emp("Kim Lee")).id}`, { name: "Kimmy Lee" })).status, 200);
+    assert.equal((await call("POST", `${S()}/employees`, { name: "Kim Lee" })).status, 200);
+    const got = (await call("GET", `${S()}/employee-sync/toast/names`)).body;
+    const names = got.names;
+    assert.deepEqual(got.unsure[employeeKey("Kim Lee")]?.sort(), ["Kim Lee", "Kimmy Lee"], "flagged for the importer to warn about");
+    assert.equal(names[employeeKey("Jonathan Smith")], "Johnny Smith", "legal name of a linked person");
+    assert.equal(names[employeeKey("Kimberly Lee")], "Kimmy Lee");
+    assert.equal(names[employeeKey("Kim Lee")], undefined, "Kim Lee is someone else here, so it's never moved");
+    assert.equal(names[employeeKey("Johnny Smith")], undefined, "same name here: nothing to map");
+  });
+
   test("disconnect removes the secret and the saved token", async () => {
     assert.equal((await call("DELETE", `${S()}/toast`)).status, 200);
     const { db } = await import("../server/db");
