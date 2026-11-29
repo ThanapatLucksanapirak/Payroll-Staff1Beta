@@ -10,6 +10,9 @@
 import type { NextFunction, Request, Response } from "express";
 
 let active: string | null = null;
+/** Goes up each time a restore or switch starts: work that read data before can tell it may be stale. */
+let epoch = 0;
+export const maintenanceEpoch = () => epoch;
 let inFlight = 0;
 const waiters = new Set<() => void>();
 
@@ -42,6 +45,7 @@ function notify() {
 export async function withMaintenance<T>(what: string, fn: () => Promise<T>): Promise<T> {
   if (active) throw Object.assign(new MaintenanceError(`A ${active === "switch" ? "database switch" : "restore"} is already running. Wait for it to finish, then try again.`));
   active = what;
+  epoch++;
   try {
     if (inFlight > 0) {
       const drained = await new Promise<boolean>((resolve) => {

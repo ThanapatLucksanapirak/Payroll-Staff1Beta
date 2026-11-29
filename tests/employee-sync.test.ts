@@ -474,4 +474,32 @@ describe("restore safety", () => {
     await restore;
     assert.equal(await emp("During Restore"), undefined);
   });
+
+  test("nor over a restore that started and finished while it was being prepared", async () => {
+    const { mutateDirectory } = await import("../server/employees");
+    const { withMaintenance, maintenanceEpoch } = await import("../server/maintenance");
+    const epoch = maintenanceEpoch();
+    await withMaintenance("restore", async () => undefined);
+    await assert.rejects(
+      mutateDirectory(siteId, (list) => ({ employees: [...list.map((e) => ({ ...e })), { id: "emp_y", name: "After Restore", role: "", active: true, pinHash: null, createdAt: "", updatedAt: "" }], result: null }), { epoch }),
+      /restore or database change/,
+    );
+    assert.equal(await emp("After Restore"), undefined);
+  });
+
+  test("marking inactive warns about a clock-in left open long ago", async () => {
+    assert.equal((await call("POST", `${S()}/employees`, { name: "Old Open" })).status, 200);
+    const oo = await emp("Old Open");
+    const at = new Date(Date.now() - 20 * 3600_000).toISOString();
+    assert.equal((await call("POST", `${S()}/punches`, { employeeId: oo.id, type: "in", at, note: "test" })).status, 200);
+    team.push({ id: "tmOO", given_name: "Old", family_name: "Open", status: "ACTIVE" });
+    let pv = await preview();
+    let r0 = item(pv, "r:tmOO");
+    assert.ok((await apply([{ key: r0.key, fingerprint: r0.fingerprint, action: "link" }])).body.results[0].ok);
+    team.find((t) => t.id === "tmOO")!.status = "INACTIVE";
+    pv = await preview(); r0 = item(pv, "r:tmOO");
+    const r = await apply([{ key: r0.key, fingerprint: r0.fingerprint, action: "update", fields: { active: "take" } }]);
+    assert.ok(r.body.results[0].ok, JSON.stringify(r.body));
+    assert.match(r.body.results[0].message, /never closed/);
+  });
 });

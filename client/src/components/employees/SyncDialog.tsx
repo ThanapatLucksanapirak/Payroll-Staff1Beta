@@ -61,7 +61,8 @@ export function SyncDialog({ siteId, status, employees, onClose }: {
   }, [preview]);
 
   const defaultTick = (i: PreviewItem) => {
-    if (i.kind === "new") return !!i.remote?.active && !i.blocked && !i.history;
+    // The Square account owner is only added when someone ticks them on purpose.
+    if (i.kind === "new") return !!i.remote?.active && !i.blocked && !i.history && !i.readOnly;
     if (i.kind === "match") return true;
     return false;
   };
@@ -101,6 +102,20 @@ export function SyncDialog({ siteId, status, employees, onClose }: {
     return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [preview, ticks, same, picks, who]);
+
+  // Say exactly what will be written: "Add 2, link 1".
+  const applyLabel = useMemo(() => {
+    const n = (a: ApplyItem["action"]) => outgoing.filter((o) => o.action === a).length;
+    const parts = [
+      n("create") && `add ${n("create")}`,
+      n("link") && `link ${n("link")}`,
+      n("update") && `update ${n("update")}`,
+      n("unlink") && `unlink ${n("unlink")}`,
+    ].filter(Boolean) as string[];
+    if (!parts.length) return "Nothing to bring in";
+    const text = parts.join(", ");
+    return text.charAt(0).toUpperCase() + text.slice(1);
+  }, [outgoing]);
 
   const apply = async () => {
     setBusy(true); setError(null);
@@ -295,7 +310,7 @@ export function SyncDialog({ siteId, status, employees, onClose }: {
             <>
               <Button variant="outline" onClick={onClose} disabled={busy} data-testid="button-sync-cancel">Cancel</Button>
               <Button onClick={() => void apply()} disabled={busy || loading || outgoing.length === 0} data-testid="button-sync-apply">
-                {busy && <Loader2 className="animate-spin" />}Bring in {plural(outgoing.length, "change", "changes")}
+                {busy && <Loader2 className="animate-spin" />}{applyLabel}
               </Button>
             </>
           )}
