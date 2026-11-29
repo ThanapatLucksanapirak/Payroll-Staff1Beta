@@ -50,15 +50,31 @@ export function ShiftsTab(p: WsProps) {
     const seen = new Set(doc.shifts.map((s) => `${employeeKey(s.employee)}|${s.date}|${s.start}|${s.end}`));
     // Square shifts keep their timecard id, so the same timecard isn't added twice
     // even if it now comes in under another name (an employee linked in Employees → Sync).
-    const ids = new Set(doc.shifts.map((s) => s.id).filter((id) => id && id.startsWith("sq_")));
-    const fresh = r.shifts.filter((s) => !(s.id && ids.has(s.id)) && !seen.has(`${employeeKey(s.employee)}|${s.date}|${s.start}|${s.end}`));
+    // A timecard edited in Square after it was pulled is not added again either (that
+    // would pay the shift twice); the toast names it so the hours can be fixed here.
+    const byId = new Map(doc.shifts.filter((s) => s.id?.startsWith("sq_")).map((s) => [s.id, s]));
+    const changed: Shift[] = [];
+    const fresh = r.shifts.filter((s) => {
+      const had = s.id ? byId.get(s.id) : undefined;
+      if (had) {
+        if (had.date !== s.date || had.start !== s.start || had.end !== s.end || (had.breakMinutes ?? 0) !== (s.breakMinutes ?? 0)) changed.push(s);
+        return false;
+      }
+      return !seen.has(`${employeeKey(s.employee)}|${s.date}|${s.start}|${s.end}`);
+    });
     const added = fresh.length;
     edit((d) => {
       const shifts = [...d.shifts, ...fresh];
       return { ...d, shifts, employees: syncEmployees(shifts, d.employees, site, profile) };
     });
-    const dupes = r.shifts.length - added;
-    toast({ title: `${added} shift${added === 1 ? "" : "s"} added`, description: dupes ? `${dupes} duplicate${dupes === 1 ? " was" : "s were"} skipped.` : undefined });
+    const dupes = r.shifts.length - added - changed.length;
+    const notes = [
+      dupes ? `${dupes} already here ${dupes === 1 ? "was" : "were"} skipped.` : "",
+      changed.length
+        ? `${changed.length} shift${changed.length === 1 ? " was" : "s were"} changed in Square after ${changed.length === 1 ? "it was" : "they were"} pulled and ${changed.length === 1 ? "was" : "were"} not updated here: ${changed.slice(0, 3).map((s) => `${s.employee} on ${s.date}`).join(", ")}${changed.length > 3 ? ", …" : ""}. Check ${changed.length === 1 ? "it" : "them"} on this tab.`
+        : "",
+    ].filter(Boolean).join(" ");
+    toast({ title: `${added} shift${added === 1 ? "" : "s"} added`, description: notes || undefined, ...(changed.length ? { variant: "destructive" as const } : {}) });
   };
 
   return (

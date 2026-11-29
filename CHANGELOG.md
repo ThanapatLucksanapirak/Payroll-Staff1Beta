@@ -12,6 +12,7 @@ few short bullets written for the people who use the app, not for developers.
 - Square hours for a linked person come in under the name used here, so the same person doesn't show up twice in a timesheet.
 - If a name already has pay history here, the app asks you to confirm it's the same person before adding them.
 - Employees can now have an email and a phone number.
+- Pulling from Square again into a timesheet never adds the same timecard twice. If a timecard was changed in Square after it was pulled, the app says which ones so you can fix the hours on the Shifts tab (before, it was added a second time and could be paid twice).
 
 ## 2026-11-27 · Safer software updates (#68)
 - An update is only switched to when every file of the new version is there and unchanged since it was built. A build that was cut short is never started.

@@ -160,6 +160,10 @@ export async function mutateDirectory<T>(siteId: string, fn: (employees: StoredE
         if (other) throw err(409, `${e.name} and ${other.name} would be linked to the same person. Nothing was changed.`);
       }
     }
+    // A restore or database switch that started while this was being worked out
+    // (it only waits so long for changes under way): don't write over it.
+    const { maintenanceActive } = await import("./maintenance");
+    if (maintenanceActive()) throw err(409, "A restore or database change started, so this change wasn't saved. Try again when it's done.");
     await save(siteId, { ...dir, employees });
     return result;
   });
