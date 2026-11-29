@@ -15,6 +15,9 @@ import { getPinKey } from "./config";
 import { actorOf, audit } from "./audit";
 import { loginThrottle, passwordKey, recordLogin } from "./auth";
 import { getUser, type UserRecord } from "./users";
+import type { SyncLink, SyncProvider } from "@shared/employeeSync";
+import { normEmail, normPhone } from "@shared/employeeSync";
+import { hasPermission } from "./permissions";
 
 const scrypt = promisify(nodeScrypt) as (pw: string, salt: string, len: number) => Promise<Buffer>;
 
@@ -30,18 +33,28 @@ export interface StoredEmployee {
    * password. Absent for PINs set before this existed (only the hash is kept).
    */
   pinEnc?: string | null;
+  /** Contact details, kept in step with Square / Toast by the employee sync. */
+  email?: string;
+  phone?: string;
+  /** Links to the same person in Square / Toast (server/employeeSync). Never set from the browser. */
+  links?: Partial<Record<SyncProvider, SyncLink>>;
   createdAt: string;
   updatedAt: string;
 }
 /** What the admin app sees: never the PIN hash. */
-export interface EmployeeView { id: string; name: string; role: string; active: boolean; hasPin: boolean; pinViewable: boolean; createdAt: string; updatedAt: string }
+export interface EmployeeView {
+  id: string; name: string; role: string; active: boolean; hasPin: boolean; pinViewable: boolean; createdAt: string; updatedAt: string;
+  /** Only for people who manage employees (contact details aren't for every viewer). */
+  email?: string; phone?: string; linked?: SyncProvider[];
+}
 interface Directory { salt: string; employees: StoredEmployee[] }
 
 const key = (siteId: string) => `employees:${siteId}`;
 export const PIN_RE = /^\d{4,6}$/;
 
-export const view = (e: StoredEmployee): EmployeeView => ({
+export const view = (e: StoredEmployee, full = false): EmployeeView => ({
   id: e.id, name: e.name, role: e.role, active: e.active, hasPin: !!e.pinHash, pinViewable: !!e.pinHash && !!e.pinEnc, createdAt: e.createdAt, updatedAt: e.updatedAt,
+  ...(full ? { email: e.email ?? "", phone: e.phone ?? "", linked: Object.keys(e.links ?? {}).filter((k) => (e.links as any)[k]) as SyncProvider[] } : {}),
 });
 
 // ── Viewable PINs (owners only) ───────────────────────────────────────────────
@@ -103,6 +116,47 @@ function withLock<T>(siteId: string, fn: () => Promise<T>): Promise<T> {
 }
 
 export function invalidateEmployeeCache() { cache = null; }
+
+/** A directory read straight from the database (not the cache), refusing one that can't be read. */
+async function loadFresh(siteId: string): Promise<Directory> {
+  const store = await db();
+  const raw = await store.getSetting(key(siteId));
+  if (raw == null) return { salt: randomBytes(16).toString("base64url"), employees: [] };
+  let dir: any;
+  try { dir = JSON.parse(raw); } catch { dir = null; }
+  if (!dir || typeof dir.salt !== "string" || !Array.isArray(dir.employees)) throw err(500, "The employee list couldn't be read. Nothing was changed.");
+  return dir;
+}
+
+/**
+ * Change a location's directory in one step, for the employee sync: under the
+ * directory lock, from a fresh read, and checked before it is saved (names unique
+ * and at most 80 characters, each Square/Toast person linked to one employee only).
+ * `fn` returns the new list, or the same array to change nothing.
+ */
+export async function mutateDirectory<T>(siteId: string, fn: (employees: StoredEmployee[]) => { employees: StoredEmployee[]; result: T } | Promise<{ employees: StoredEmployee[]; result: T }>): Promise<T> {
+  return withLock(siteId, async () => {
+    const dir = await loadFresh(siteId);
+    const { employees, result } = await fn(dir.employees.map((e) => ({ ...e })));
+    if (employees === dir.employees) return result;
+    const names = new Set<string>();
+    const ext = new Set<string>();
+    for (const e of employees) {
+      if (!e || typeof e.id !== "string" || typeof e.name !== "string" || !e.name || e.name.length > 80) throw err(500, "An employee change was refused because it would have saved a bad entry. Nothing was changed.");
+      const k = employeeKey(e.name);
+      if (names.has(k)) throw err(409, `${e.name} is already in the list for this location.`);
+      names.add(k);
+      for (const [p, l] of Object.entries(e.links ?? {})) {
+        if (!l) continue;
+        const x = `${p}:${l.externalId}`;
+        if (ext.has(x)) throw err(409, "Two employees would be linked to the same person. Nothing was changed.");
+        ext.add(x);
+      }
+    }
+    await save(siteId, { ...dir, employees });
+    return result;
+  });
+}
 
 // ── PIN hashes in backups ─────────────────────────────────────────────────────
 // A 4–6 digit PIN hash can be cracked in minutes, so only an owner's backup
@@ -200,6 +254,8 @@ export const employeeInputSchema = z.object({
   pin: z.string().trim().regex(PIN_RE, "The PIN must be 4 to 6 digits.").nullable().optional(),
   role: z.string().trim().max(60).default(""),
   active: z.boolean().default(true),
+  email: z.string().trim().max(120).refine((v) => !v || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v), "Enter a valid email address, or leave it empty.").optional(),
+  phone: z.string().trim().max(30).refine((v) => !v || !!normPhone(v), "Enter a valid phone number, or leave it empty.").optional(),
 });
 
 export async function createEmployee(siteId: string, input: z.input<typeof employeeInputSchema>): Promise<StoredEmployee> {
@@ -213,6 +269,8 @@ export async function createEmployee(siteId: string, input: z.input<typeof emplo
     const now = new Date().toISOString();
     const id = `emp_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
     const e: StoredEmployee = { id, name, role: data.role, active: data.active, pinHash, pinEnc: data.pin ? encryptPin(data.pin, siteId, id) : null, createdAt: now, updatedAt: now };
+    if (data.email) e.email = normEmail(data.email);
+    if (data.phone) e.phone = normPhone(data.phone);
     await save(siteId, { ...dir, employees: [...dir.employees, e] });
     return e;
   });
@@ -228,6 +286,8 @@ export async function updateEmployee(siteId: string, id: string, patch: Partial<
     if (data.name !== undefined) next.name = normalizeName(data.name);
     if (data.role !== undefined) next.role = data.role;
     if (data.active !== undefined) next.active = data.active;
+    if (data.email !== undefined) next.email = normEmail(data.email);
+    if (data.phone !== undefined) next.phone = normPhone(data.phone);
     if (data.pin !== undefined) {
       next.pinHash = data.pin ? await hashPin(data.pin, dir.salt) : null;
       next.pinEnc = data.pin ? encryptPin(data.pin, siteId, id) : null;
@@ -322,7 +382,9 @@ async function siteOr404(req: Request, res: Response) {
 export function registerEmployeeRoutes(app: Express) {
   app.get("/api/sites/:siteId/employees", h(async (req, res) => {
     const site = await siteOr404(req, res); if (!site) return;
-    res.json((await listEmployees(site.id)).map(view).sort((a, b) => a.name.localeCompare(b.name)));
+    const user = res.locals.user as UserRecord | undefined;
+    const full = !!user && (await hasPermission(user, "employees.manage"));
+    res.json((await listEmployees(site.id)).map((e) => view(e, full)).sort((a, b) => a.name.localeCompare(b.name)));
   }));
   // Employee changes go to Settings → Activity: who added, changed or removed whom,
   // and when a PIN was set or cleared (never the PIN itself).
@@ -330,7 +392,7 @@ export function registerEmployeeRoutes(app: Express) {
     const site = await siteOr404(req, res); if (!site) return;
     const e = await createEmployee(site.id, req.body);
     audit({ ...actorOf(req, res), action: "employee.create", target: `employee:${e.id}`, detail: `${e.name} at ${site.name}${e.pinHash ? ", with a PIN" : ""}` });
-    res.json(view(e));
+    res.json(view(e, true));
   }));
   app.put("/api/sites/:siteId/employees/:id", h(async (req, res) => {
     const site = await siteOr404(req, res); if (!site) return;
@@ -341,7 +403,7 @@ export function registerEmployeeRoutes(app: Express) {
     const pin = req.body && "pin" in req.body ? (req.body.pin ? "PIN changed" : "PIN cleared") : "";
     const renamed = before && before.name !== e.name ? `renamed from ${before.name}` : "";
     audit({ ...actorOf(req, res), action: pin ? "employee.pin" : "employee.update", target: `employee:${e.id}`, detail: [e.name, renamed, pin, changed.length ? `fields: ${changed.slice(0, 8).join(", ")}` : ""].filter(Boolean).join(", ") });
-    res.json(view(e));
+    res.json(view(e, true));
   }));
   app.delete("/api/sites/:siteId/employees/:id", h(async (req, res) => {
     const site = await siteOr404(req, res); if (!site) return;

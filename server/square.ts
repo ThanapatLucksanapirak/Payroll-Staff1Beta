@@ -75,7 +75,7 @@ export async function listLocations(token: string): Promise<{ id: string; name: 
   return (data.locations ?? []).filter((l: any) => l.status !== "INACTIVE").map((l: any) => ({ id: l.id, name: l.name ?? l.id, timezone: l.timezone ?? null }));
 }
 
-export async function pullTimecards(token: string, opts: { locationId?: string; start: string; end: string; timezone: string }) {
+export async function pullTimecards(token: string, opts: { locationId?: string; start: string; end: string; timezone: string; names?: Map<string, string> }) {
   let locationId = opts.locationId;
   if (!locationId) {
     const locs = await listLocations(token);
@@ -108,8 +108,10 @@ export async function pullTimecards(token: string, opts: { locationId?: string; 
   } while (cursor && ++pages < MAX_PAGES);
   const truncated = !!cursor;
 
-  const names: Record<string, string> = {};
-  const needed = new Set(timecards.map((tc) => tc.team_member_id).filter(Boolean));
+  // People linked to an app employee (Employees → Sync) get the app's name, so a
+  // timesheet doesn't split them in two when the names differ.
+  const names: Record<string, string> = Object.fromEntries(opts.names ?? []);
+  const needed = new Set(timecards.map((tc) => tc.team_member_id).filter((id) => id && !(id in names)));
   if (needed.size) {
     // Look up only this location's team, and stop once every name is known.
     let tmCursor: string | undefined;
@@ -119,6 +121,7 @@ export async function pullTimecards(token: string, opts: { locationId?: string; 
       if (tmCursor) body.cursor = tmCursor;
       const data = await call(token, "/team-members/search", { method: "POST", body });
       for (const tm of data.team_members ?? []) {
+        if (opts.names?.has(tm.id)) continue;
         names[tm.id] = `${tm.given_name ?? ""} ${tm.family_name ?? ""}`.trim() || tm.id;
         needed.delete(tm.id);
       }
@@ -206,4 +209,58 @@ export async function pullDailySales(token: string, opts: { locationId?: string;
   } while (cursor && ++guard < 200);
   if (cursor) console.warn("[square] daily sales stopped after 200 pages; later orders were not counted");
   return out;
+}
+
+// ── Team members (Employees → Sync) ──────────────────────────────────────────
+export interface SquareTeamMember {
+  id: string; givenName: string; familyName: string; email: string; phone: string;
+  active: boolean; isOwner: boolean; updatedAt: string | null;
+}
+function toMember(tm: any): SquareTeamMember | null {
+  if (!tm || typeof tm !== "object" || typeof tm.id !== "string" || !tm.id) return null;
+  return {
+    id: tm.id, givenName: String(tm.given_name ?? ""), familyName: String(tm.family_name ?? ""),
+    email: String(tm.email_address ?? ""), phone: String(tm.phone_number ?? ""),
+    active: tm.status !== "INACTIVE", isOwner: tm.is_owner === true, updatedAt: typeof tm.updated_at === "string" ? tm.updated_at : null,
+  };
+}
+/** Pages of team members read per list (200 each at most). */
+const MAX_TEAM_PAGES = 50;
+
+/** Everyone assigned to this Square location, active and inactive. Throws when the list would be incomplete. */
+export async function listTeamMembers(token: string, locationId: string): Promise<SquareTeamMember[]> {
+  if (!locationId) throw new SquareError("Pick the Square location for this location in Settings → Locations first.", 400);
+  const out: SquareTeamMember[] = [];
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  let pages = 0;
+  do {
+    const body: any = { limit: 200, query: { filter: { location_ids: [locationId] } } };
+    if (cursor) body.cursor = cursor;
+    const data = await call(token, "/team-members/search", { method: "POST", body });
+    if (data.team_members !== undefined && !Array.isArray(data.team_members)) {
+      throw new SquareError("Square sent a team list that couldn't be read. Try again in a minute.");
+    }
+    for (const raw of data.team_members ?? []) {
+      const m = toMember(raw);
+      if (!m || seen.has(m.id)) continue;
+      seen.add(m.id);
+      out.push(m);
+    }
+    cursor = typeof data.cursor === "string" && data.cursor ? data.cursor : undefined;
+  } while (cursor && ++pages < MAX_TEAM_PAGES);
+  // Never act on part of the team: someone missing from a cut-off list would look removed.
+  if (cursor) throw new SquareError(`Square has more than ${MAX_TEAM_PAGES * 200} team members at this location, which is more than the sync can read at once.`, 400);
+  return out;
+}
+
+/** One team member by id, or null when Square says there's no such person. */
+export async function getTeamMember(token: string, id: string): Promise<SquareTeamMember | null> {
+  try {
+    const data = await call(token, `/team-members/${encodeURIComponent(id)}`);
+    return toMember(data.team_member);
+  } catch (err: any) {
+    if (err instanceof SquareError && err.code === "NOT_FOUND") return null;
+    throw err;
+  }
 }
