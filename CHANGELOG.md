@@ -6,6 +6,14 @@ Settings → About, next to the matching update.
 Add an entry with every pull request: a `## YYYY-MM-DD · Title (#PR)` heading and a
 few short bullets written for the people who use the app, not for developers.
 
+## 2026-11-29 · Employees from Toast (#72)
+- Settings → Locations has a Toast section: enter the client ID, secret and restaurant GUID from Toast. The secret is never shown again and never goes into backups you download.
+- Employees → Sync now works with Toast too. When a location has both Square and Toast, the Sync button lists each one.
+- People who go by a different name in Toast (a chosen name) are matched to the app by either name, so nobody is added twice.
+- Sending to Toast can change names and active/inactive. Toast doesn't let apps change emails or phones, so the app says so. A new name goes to Toast's chosen name, so the legal first name in Toast stays as it is.
+- Toast allows only 2 sign-ins an hour, so the app keeps one sign-in and shares it with every location that uses the same Toast credentials.
+- Bringing people in works with standard Toast API access. Sending changes needs Toast employee write access.
+
 ## 2026-11-29 · Small fixes after sending to Square (#71)
 - After you send changes, the Send window's heading now says they were sent instead of still asking you to choose.
 - Behind the scenes: a face-check test that sometimes failed on a busy machine is now steady. The face check itself works the same.

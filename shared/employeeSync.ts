@@ -37,6 +37,8 @@ export interface RemotePerson {
   updatedAt: string | null;
   /** Set when this person can't be changed through the API (e.g. the Square account owner). */
   readOnly: string | null;
+  /** Other names this person goes by there (e.g. Toast's legal first name next to a chosen one), for matching only. */
+  otherNames?: string[];
 }
 
 export interface LocalPerson {
@@ -165,8 +167,8 @@ export function buildPlan(locals: LocalPerson[], remotes: RemotePerson[]): Plan 
       if (hits.length === 1) { match = hits[0]; by = "email"; } else if (hits.length > 1) candidates = hits;
     }
     if (!match && !candidates.length) {
-      const k = employeeKey(r.fields.name);
-      const hits = k ? unlinked().filter((l) => employeeKey(l.fields.name) === k) : [];
+      const keys = new Set([r.fields.name, ...(r.otherNames ?? [])].map(employeeKey).filter(Boolean));
+      const hits = keys.size ? unlinked().filter((l) => keys.has(employeeKey(l.fields.name))) : [];
       if (hits.length === 1) {
         // Same name but a different email on both sides is two different people.
         const h = hits[0];
@@ -239,4 +241,8 @@ export interface PreviewItem extends PlanItem {
   /** The names differ and pay so far was under the provider's name. */
   nameWarning: string | null;
 }
-export interface Preview { provider: SyncProvider; label: string; scopeName: string; items: PreviewItem[]; counts: Plan["counts"]; skipped: string[] }
+export interface Preview {
+  provider: SyncProvider; label: string; scopeName: string; items: PreviewItem[]; counts: Plan["counts"]; skipped: string[];
+  /** Fields the app can send to this provider (absent: it can't send at all). */
+  writable?: SyncField[];
+}

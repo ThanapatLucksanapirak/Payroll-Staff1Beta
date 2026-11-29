@@ -98,6 +98,8 @@ export async function deleteSite(id: string): Promise<void> {
   if (used) throw Object.assign(new Error("This location still has saved timesheets. Move or delete them first, or archive the location instead."), { status: 409 });
   await saveSites(sites.filter((s) => s.id !== id));
   await store.deleteSetting(K.square(id)).catch(() => undefined);
+  // The Toast token and sign-in count belong to the API client (maybe shared with other locations), not this location.
+  await store.deleteSetting(`toast:${id}`).catch(() => undefined);
   await store.deleteSetting(K.wages(id)).catch(() => undefined);
   const cats = await getCategories();
   if (cats.some((x) => x.siteId === id)) await saveCategories(cats.filter((x) => x.siteId !== id));
