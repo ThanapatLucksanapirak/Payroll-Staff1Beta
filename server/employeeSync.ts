@@ -23,6 +23,7 @@ import * as settings from "./settings";
 import { type StoredEmployee, listEmployees, mutateDirectory, nameSuggestions } from "./employees";
 import { type SquareTeamMember, SquareError, getTeamMember, listTeamMembers } from "./square";
 import { actorOf, audit } from "./audit";
+import { db } from "./db";
 
 // ── Providers ─────────────────────────────────────────────────────────────────
 export interface ProviderStatus { provider: SyncProvider; label: string; connected: boolean; ready: boolean; message: string | null; scopeName: string }
@@ -78,7 +79,7 @@ const squareProvider: EmployeeProvider = {
         externalId: m.id,
         fields: normFields({ name: joinName(m.givenName, m.familyName), email: m.email, phone: m.phone, active: m.active }),
         updatedAt: m.updatedAt,
-        readOnly: m.isOwner ? "This is the Square account owner. Change their details in Square." : null,
+        readOnly: m.isOwner ? "This is the Square account owner. They can be added here, but their details can only be changed in Square." : null,
       };
     }
   },
@@ -186,6 +187,8 @@ export async function applySync(site: Site, p: EmployeeProvider, requested: Appl
   if (running.has(runKey)) throw Object.assign(new Error("A sync for this location is already running. Wait for it to finish."), { status: 409 });
   running.add(runKey);
   try {
+    const { maintenanceEpoch } = await import("./maintenance");
+    const epoch = maintenanceEpoch();
     const fresh = await snapshot(site, p);
     const byKey = new Map(fresh.items.map((i) => [i.key, i]));
     const scope = p.scope(site);
@@ -264,6 +267,8 @@ export async function applySync(site: Site, p: EmployeeProvider, requested: Appl
           if (f === "active" && remote.active === false && cur.active) {
             const open = await openShift(site.id, cur.id);
             if (open) { refused = `${cur.name} is clocked in. Clock them out before marking them inactive.`; break; }
+            const old = await oldOpenClockIn(site.id, cur.id);
+            if (old) notes.push(`note: they still have a clock-in from ${old.slice(0, 10)} that was never closed, so fix it in Live → Fix punches`);
           }
           if (f === "email") next.email = remote.email;
           if (f === "phone") next.phone = remote.phone;
@@ -280,7 +285,7 @@ export async function applySync(site: Site, p: EmployeeProvider, requested: Appl
         out.push({ key: req.key, ok: true, employeeId: cur.id, name: cur.name, message: [req.action === "link" ? `Linked to ${label} (${remote.name})` : `Updated from ${label}`, ...notes].join(", ") + "." });
       }
       return { employees: out.some((r) => r.ok) ? list : employees, result: out };
-    });
+    }, { epoch });
 
     for (const r of results.filter((x) => x.ok).slice(0, 200)) {
       audit({ ...actor, action: "employee.sync", target: r.employeeId ? `employee:${r.employeeId}` : `site:${site.id}`, detail: `${r.name} at ${site.name}: ${r.message}` });
@@ -293,6 +298,15 @@ export async function applySync(site: Site, p: EmployeeProvider, requested: Appl
   } finally {
     running.delete(runKey);
   }
+}
+
+/** The start of a clock-in left open so long it no longer counts as clocked in (last 60 days), or null. */
+async function oldOpenClockIn(siteId: string, employeeId: string): Promise<string | null> {
+  const { clockState } = await import("@shared/punches");
+  const now = Date.now();
+  const list = await (await db()).listPunches({ siteId, employeeId, from: new Date(now - 60 * 86400_000).toISOString(), to: new Date(now + 1).toISOString() });
+  const st = clockState(list, now);
+  return st.stale && st.last?.type !== "out" ? st.last?.at ?? null : null;
 }
 
 /** Square team member id → app name, for this location's links (used by the timecard pull). */

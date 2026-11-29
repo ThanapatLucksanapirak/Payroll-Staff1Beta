@@ -134,7 +134,11 @@ async function loadFresh(siteId: string): Promise<Directory> {
  * and at most 80 characters, each Square/Toast person linked to one employee only).
  * `fn` returns the new list, or the same array to change nothing.
  */
-export async function mutateDirectory<T>(siteId: string, fn: (employees: StoredEmployee[]) => { employees: StoredEmployee[]; result: T } | Promise<{ employees: StoredEmployee[]; result: T }>): Promise<T> {
+export async function mutateDirectory<T>(
+  siteId: string,
+  fn: (employees: StoredEmployee[]) => { employees: StoredEmployee[]; result: T } | Promise<{ employees: StoredEmployee[]; result: T }>,
+  opts: { epoch?: number } = {},
+): Promise<T> {
   return withLock(siteId, async () => {
     const dir = await loadFresh(siteId);
     const given = dir.employees.map((e) => ({ ...e }));
@@ -156,9 +160,11 @@ export async function mutateDirectory<T>(siteId: string, fn: (employees: StoredE
       }
     }
     // A restore or database switch that started while this was being worked out
-    // (it only waits so long for changes under way): don't write over it.
-    const { maintenanceActive } = await import("./maintenance");
-    if (maintenanceActive()) throw err(409, "A restore or database change started, so this change wasn't saved. Try again when it's done.");
+    // (even one that has already finished): don't write over it.
+    const { maintenanceActive, maintenanceEpoch } = await import("./maintenance");
+    if (maintenanceActive() || (opts.epoch !== undefined && maintenanceEpoch() !== opts.epoch)) {
+      throw err(409, "A restore or database change happened while this was being prepared, so nothing was saved. Look again and try once more.");
+    }
     await save(siteId, { ...dir, employees });
     return result;
   });
