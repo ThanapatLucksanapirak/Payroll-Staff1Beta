@@ -455,3 +455,23 @@ describe("review fixes", () => {
     assert.equal((await call("POST", `${S()}/employee-sync/__proto__/preview`)).status, 404);
   });
 });
+
+describe("restore safety", () => {
+  test("a sync change isn't saved over a restore that started meanwhile", async () => {
+    const { mutateDirectory } = await import("../server/employees");
+    const { withMaintenance } = await import("../server/maintenance");
+    let release!: () => void;
+    const held = new Promise<void>((r) => { release = r; });
+    let started!: () => void;
+    const running = new Promise<void>((r) => { started = r; });
+    const restore = withMaintenance("restore", async () => { started(); await held; });
+    await running;
+    await assert.rejects(
+      mutateDirectory(siteId, (list) => ({ employees: [...list.map((e) => ({ ...e })), { id: "emp_x", name: "During Restore", role: "", active: true, pinHash: null, createdAt: "", updatedAt: "" }], result: null })),
+      /restore or database change/,
+    );
+    release();
+    await restore;
+    assert.equal(await emp("During Restore"), undefined);
+  });
+});
