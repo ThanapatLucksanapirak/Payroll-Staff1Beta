@@ -108,7 +108,7 @@ function SiteEditor({ site, onDeleted, onDirtyChange }: { site: Site; onDeleted:
   const discard = () => { setDraft(site); pending.discardAll(); };
 
   const remove = async () => {
-    if (!(await confirm({ title: `Delete ${site.name}?`, description: "Its saved rates, Square connection and location-only categories are removed. Timesheets must be moved or deleted first.", confirmLabel: "Delete location", destructive: true, typeToConfirm: "DELETE" }))) return;
+    if (!(await confirm({ title: `Delete ${site.name}?`, description: "Its saved rates, Square and Toast connections and location-only categories are removed. Timesheets must be moved or deleted first.", confirmLabel: "Delete location", destructive: true, typeToConfirm: "DELETE" }))) return;
     try {
       await api("DELETE", `/api/sites/${site.id}`);
       onDeleted();
@@ -165,7 +165,7 @@ function SiteEditor({ site, onDeleted, onDirtyChange }: { site: Site; onDeleted:
         <Button variant="outline" disabled={!dirty || saving} onClick={discard} data-testid="button-discard-location">Discard</Button>
         <Button disabled={!dirty || saving} onClick={save} data-testid="button-save-location">{saving && <Loader2 className="animate-spin" />}Save changes</Button>
       </div>
-      <p className="-mt-3 px-1 text-xs text-muted-foreground">Settings on this page are saved together with Save changes. Adding or removing a kiosk device, connecting Square and the manager PIN happen right away.</p>
+      <p className="-mt-3 px-1 text-xs text-muted-foreground">Settings on this page are saved together with Save changes. Adding or removing a kiosk device, connecting Square or Toast and the manager PIN happen right away.</p>
     </div>
     </PendingChangesProvider>
   );

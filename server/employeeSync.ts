@@ -233,7 +233,7 @@ const toastProvider: EmployeeProvider = {
   id: "toast",
   async status(site) {
     const c = await getToastCreds(site.id);
-    const base = { provider: "toast" as const, label: "Toast", connected: !!c, scopeName: c ? `restaurant ${c.restaurantGuid.slice(0, 8)}…` : "" };
+    const base = { provider: "toast" as const, label: "Toast", connected: !!c, scopeName: c ? `restaurant ${c.restaurantGuid.slice(0, 8)}` : "" };
     if (!c) return { ...base, ready: false, message: "Connect Toast for this location in Settings → Locations." };
     return { ...base, ready: true, message: null };
   },
