@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "wouter";
 import { useQuery } from "@tanstack/react-query";
-import { AlertTriangle, Camera, Dices, Download, Eye, EyeOff, Images, KeyRound, Loader2, Pencil, Plus, RefreshCw, Search, Trash2, UserRound } from "lucide-react";
+import { AlertTriangle, Camera, Dices, Download, Eye, EyeOff, Images, KeyRound, Loader2, Pencil, Plus, RefreshCw, Search, Trash2, Upload, UserRound } from "lucide-react";
 import { useApp } from "@/context/AppData";
 import { api, errorMessage, queryClient } from "@/lib/api";
 import { can, canEdit, isAdmin } from "@/lib/roles";
@@ -22,6 +22,7 @@ import { cn } from "@/lib/utils";
 import { YtdPanel } from "@/components/pay/YtdPanel";
 import { PortalSettingsCard } from "@/components/settings/PortalSettings";
 import { SyncDialog, type SyncStatus } from "@/components/employees/SyncDialog";
+import { PublishDialog } from "@/components/employees/PublishDialog";
 import { EmployeePhotosDialog, FaceBadge, SitePhotosDialog, useFaceSummaries } from "@/components/face/FacePhotos";
 
 export interface EmployeeRow { id: string; name: string; role: string; active: boolean; hasPin: boolean; email?: string; phone?: string; linked?: ("square" | "toast")[]; pinViewable?: boolean; createdAt: string; updatedAt: string }
@@ -56,6 +57,7 @@ export function EmployeesPage() {
   const [editing, setEditing] = useState<EmployeeRow | "new" | null>(null);
   const [importing, setImporting] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [publishing, setPublishing] = useState(false);
   const syncQ = useQuery<{ providers: SyncStatus[] }>({ queryKey: ["/api/sites", site.id, "employee-sync"], enabled: admin });
   const square = (syncQ.data?.providers ?? []).find((p) => p.provider === "square" && p.connected);
   const [search, setSearch] = useState("");
@@ -131,6 +133,7 @@ export function EmployeesPage() {
               ? <Button variant="ghost" onClick={() => setPins(null)} data-testid="button-hide-pins"><EyeOff /> Hide PINs</Button>
               : <Button variant="ghost" onClick={() => setAskPins(true)} data-testid="button-show-pins"><Eye /> Show PINs</Button>)}
             {admin && square && <Button variant="outline" onClick={() => setSyncing(true)} data-testid="button-sync-employees"><RefreshCw /> Sync with {square.label}</Button>}
+            {isAdmin(app.user) && square?.ready && <Button variant="outline" onClick={() => setPublishing(true)} data-testid="button-publish-employees"><Upload /> Send to {square.label}</Button>}
             {admin && <Button variant="ghost" onClick={() => setImporting(true)} data-testid="button-import-employees"><Download /> Import names</Button>}
             {admin && <Button onClick={() => setEditing("new")} data-testid="button-add-employee"><Plus /> Add employee</Button>}
           </>
@@ -247,6 +250,7 @@ export function EmployeesPage() {
 
       {editing && <EmployeeDialog siteId={site.id} employee={editing === "new" ? null : editing} onClose={() => setEditing(null)} />}
       {syncing && square && <SyncDialog siteId={site.id} status={square} employees={q.data ?? []} onClose={() => setSyncing(false)} />}
+      {publishing && square && <PublishDialog siteId={site.id} status={square} onClose={() => setPublishing(false)} />}
       {importing && <ImportNamesDialog siteId={site.id} onClose={() => setImporting(false)} />}
       {photosFor && <EmployeePhotosDialog siteId={site.id} employee={photosFor} tz={site.rules.timezone} canManage={admin} onClose={() => setPhotosFor(null)} />}
       {allPhotos && <SitePhotosDialog siteId={site.id} employees={q.data ?? []} tz={site.rules.timezone} onClose={() => setAllPhotos(false)} onOpenEmployee={(e) => { const row = (q.data ?? []).find((x) => x.id === e.id); if (row) { setAllPhotos(false); setPhotosFor(row); } }} />}
