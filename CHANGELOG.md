@@ -6,6 +6,10 @@ Settings → About, next to the matching update.
 Add an entry with every pull request: a `## YYYY-MM-DD · Title (#PR)` heading and a
 few short bullets written for the people who use the app, not for developers.
 
+## 2026-11-29 · Small fixes after sending to Square (#71)
+- After you send changes, the Send window's heading now says they were sent instead of still asking you to choose.
+- Behind the scenes: a face-check test that sometimes failed on a busy machine is now steady. The face check itself works the same.
+
 ## 2026-11-29 · Send employee changes to Square (#70)
 - Employees → Send to Square lists what you changed here (names, emails, phones, status) and people who are only in the app. Tick what to send and confirm. Square isn't changed until you do.
 - If the same thing was also changed in Square since you looked, that person isn't sent and the app tells you, so nothing made in Square is overwritten.

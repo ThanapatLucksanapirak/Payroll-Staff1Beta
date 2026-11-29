@@ -161,6 +161,9 @@ let queue: Promise<unknown> = Promise.resolve();
 let waiting = 0;
 /** How long a check has been taking lately (a moving average), to tell how long the queue will take. */
 let checkMs = 400;
+/** Tests only: hold the pace estimate at a fixed value (null lets it adapt again). */
+let pinnedCheckMs: number | null = null;
+export function pinCheckMsForTest(ms: number | null) { pinnedCheckMs = ms; checkMs = ms ?? 400; }
 
 async function detect(bytes: Buffer, opts: FaceCheckOptions): Promise<FaceVerdict> {
   const w = await getWorker();
@@ -198,7 +201,7 @@ export function checkFaceJpeg(bytes: Buffer, opts: FaceCheckOptions = {}, starte
     started = true;
     const t0 = Date.now();
     try { return await detect(bytes, opts); }
-    finally { checkMs = Math.min(faceLimits.timeoutMs, Math.max(50, checkMs * 0.8 + (Date.now() - t0) * 0.2)); }
+    finally { if (pinnedCheckMs === null) checkMs = Math.min(faceLimits.timeoutMs, Math.max(50, checkMs * 0.8 + (Date.now() - t0) * 0.2)); }
   };
   const run = queue.then(next, next).finally(() => { waiting--; });
   queue = run.catch(() => undefined);
