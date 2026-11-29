@@ -250,6 +250,10 @@ const toastProvider: EmployeeProvider = {
       if (e) elsewhere.push(toastRemote(e));
     }
     const skipped: string[] = [];
+    // Unconfirmed in Toast's docs: whether archived people are listed. If none show up, say so,
+    // because the check before adding someone can't see a person it isn't shown.
+    if (all.length && !all.some((e) => e.deleted)) skipped.push("Toast didn't list anyone archived. Before adding someone to Toast, check they aren't archived there, so they aren't added twice.");
+    skipped.push("Making someone inactive here archives them in Toast. If they also work at another restaurant in your Toast group, check there afterwards.");
     const people: RemotePerson[] = [];
     for (const e of all) {
       const r = toastRemote(e);
@@ -318,7 +322,7 @@ async function snapshot(site: Site, p: EmployeeProvider): Promise<Preview> {
     });
   const counts = { new: 0, match: 0, linked: 0, ambiguous: 0, gone: 0, local: 0 } as Plan["counts"];
   for (const i of items) counts[i.kind === "linked" && i.elsewhere ? "gone" : i.kind]++;
-  return { provider: p.id, label: status.label, scopeName: status.scopeName, items, counts, skipped: listed.skipped };
+  return { provider: p.id, label: status.label, scopeName: status.scopeName, items, counts, skipped: listed.skipped, ...(p.write ? { writable: p.write.writable } : {}) };
 }
 
 /**

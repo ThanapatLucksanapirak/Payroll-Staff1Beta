@@ -157,6 +157,17 @@ describe("Toast connection", () => {
     assert.equal(logins - before, 1);
   });
 
+  test("a wrong secret sent during a good sign-in is still refused", async () => {
+    await dropToken();
+    const [good, bad] = await Promise.all([
+      call("POST", `${S()}/employee-sync/toast/preview`),
+      call("PUT", `${S()}/toast`, { clientId: "client-1", clientSecret: "secret-typo", restaurantGuid: GUID }),
+    ]);
+    assert.equal(good.status, 200);
+    assert.equal(bad.status, 400, JSON.stringify(bad.body));
+    await preview();
+  });
+
   test("saving the connection again reuses the token, and a typo doesn't break the working one", async () => {
     const before = logins;
     assert.equal((await call("PUT", `${S()}/toast`, { clientId: "client-1", clientSecret: "secret-ok", restaurantGuid: GUID })).status, 200);
@@ -188,7 +199,9 @@ describe("Toast import and publish", () => {
   test("publish: names and status go out; email and phone are refused with a clear reason", async () => {
     const ana = await emp("Ana Ruiz");
     assert.equal((await call("PUT", `${S()}/employees/${ana.id}`, { name: "Ana Ruiz Diaz", email: "ana.new@x.com" })).status, 200);
-    let row = rowOf(await preview(), ana.id);
+    const pv0 = await preview();
+    assert.deepEqual(pv0.writable, ["name", "active"], "the Send dialog knows email and phone can't go to Toast");
+    let row = rowOf(pv0, ana.id);
     let r = await publish([{ key: row.key, fingerprint: row.fingerprint, action: "update", fields: ["email"] }]);
     assert.match(r.body.results[0].message, /doesn't let apps change the email/);
     assert.equal(writes.length, 0);

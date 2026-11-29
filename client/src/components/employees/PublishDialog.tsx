@@ -52,7 +52,9 @@ export function PublishDialog({ siteId, status, onClose }: { siteId: string; sta
   }, [preview]);
 
   const blockedReason = (i: PreviewItem) => (!i.app?.active ? "Inactive here" : !i.app.name.trim().includes(" ") ? `${label} needs a first and last name` : null);
-  const fieldTick = (i: PreviewItem, d: FieldDiff) => ticks[tk(i, d.field)] ?? (d.state === "outgoing" && !clears(d));
+  // Fields the provider doesn't let apps change are never ticked (the server would refuse them).
+  const canSend = (f: FieldDiff["field"]) => !preview?.writable || preview.writable.includes(f);
+  const fieldTick = (i: PreviewItem, d: FieldDiff) => canSend(d.field) && (ticks[tk(i, d.field)] ?? (d.state === "outgoing" && !clears(d)));
   const rowTick = (i: PreviewItem) => !blockedReason(i) && (ticks[i.key] ?? false);
 
   const outgoing = useMemo(() => {
@@ -90,13 +92,14 @@ export function PublishDialog({ siteId, status, onClose }: { siteId: string; sta
 
   const fieldRow = (i: PreviewItem, d: FieldDiff) => {
     const clear = clears(d);
-    const note = d.state === "conflict" ? "Changed in both places" : d.state === "differs" ? "Never matched" : null;
+    const locked = !canSend(d.field);
+    const note = locked ? `Change it in ${label}` : d.state === "conflict" ? "Changed in both places" : d.state === "differs" ? "Never matched" : null;
     return (
-      <label key={d.field} className="flex min-h-10 cursor-pointer items-start gap-3">
-        <Checkbox className="mt-0.5" checked={fieldTick(i, d)} onCheckedChange={(v) => setTicks((t) => ({ ...t, [tk(i, d.field)]: !!v }))} data-testid={`checkbox-publish-${i.key}-${d.field}`} />
+      <label key={d.field} className={cn("flex min-h-10 items-start gap-3", locked ? "opacity-70" : "cursor-pointer")}>
+        <Checkbox className="mt-0.5" checked={fieldTick(i, d)} disabled={locked} onCheckedChange={(v) => setTicks((t) => ({ ...t, [tk(i, d.field)]: !!v }))} data-testid={`checkbox-publish-${i.key}-${d.field}`} />
         <span className="min-w-0 flex-1 text-[13px]">
           <span className="font-medium">{FIELD_LABEL[d.field]}</span>
-          {clear && <span className="ml-2 text-xs font-medium text-warning">Clear in {label}</span>}
+          {clear && !locked && <span className="ml-2 text-xs font-medium text-warning">Clear in {label}</span>}
           {note && <span className="ml-2 text-xs font-medium text-warning">{note}</span>}
           <span className="block truncate text-xs text-muted-foreground tabular">{show(d.remote, d.field)} → {show(d.app, d.field)}</span>
         </span>

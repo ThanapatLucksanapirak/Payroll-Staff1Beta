@@ -241,4 +241,8 @@ export interface PreviewItem extends PlanItem {
   /** The names differ and pay so far was under the provider's name. */
   nameWarning: string | null;
 }
-export interface Preview { provider: SyncProvider; label: string; scopeName: string; items: PreviewItem[]; counts: Plan["counts"]; skipped: string[] }
+export interface Preview {
+  provider: SyncProvider; label: string; scopeName: string; items: PreviewItem[]; counts: Plan["counts"]; skipped: string[];
+  /** Fields the app can send to this provider (absent: it can't send at all). */
+  writable?: SyncField[];
+}

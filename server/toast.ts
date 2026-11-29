@@ -110,7 +110,8 @@ const signingIn = new Map<string, Promise<string>>();
 
 /** A Toast token, reused until shortly before it expires. */
 function token(creds: ToastCreds): Promise<string> {
-  const key = tokenKey(creds);
+  // Shared only with callers using the same secret: a mistyped secret must never ride on a good sign-in.
+  const key = `${tokenKey(creds)}|${sha(creds.clientSecret)}`;
   const running = signingIn.get(key);
   if (running) return running;
   const p = signIn(creds).finally(() => signingIn.delete(key));
