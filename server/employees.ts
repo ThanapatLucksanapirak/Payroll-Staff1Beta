@@ -15,7 +15,7 @@ import { getPinKey } from "./config";
 import { actorOf, audit } from "./audit";
 import { loginThrottle, passwordKey, recordLogin } from "./auth";
 import { getUser, type UserRecord } from "./users";
-import type { SyncLink, SyncProvider } from "@shared/employeeSync";
+import type { SyncFields, SyncLink, SyncProvider } from "@shared/employeeSync";
 import { normEmail, normPhone } from "@shared/employeeSync";
 import { hasPermission } from "./permissions";
 
@@ -42,7 +42,7 @@ export interface StoredEmployee {
    * A create sent to Square / Toast whose answer hasn't been seen yet. Saved before
    * sending, so publishing again reuses the same key and can't add them twice.
    */
-  pendingCreate?: Partial<Record<SyncProvider, { key: string; at: string }>>;
+  pendingCreate?: Partial<Record<SyncProvider, { key: string; at: string; fields?: SyncFields }>>;
   createdAt: string;
   updatedAt: string;
 }

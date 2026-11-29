@@ -13,7 +13,7 @@ import type { SyncStatus } from "./SyncDialog";
 import { Section, plural, show } from "./syncParts";
 
 type Field = FieldDiff["field"];
-interface PublishItem { key: string; fingerprint: string; action: "create" | "update"; fields?: Field[] }
+interface PublishItem { key: string; fingerprint: string; action: "create" | "update"; fields?: Field[]; clear?: Field[] }
 interface PublishResult { key: string; ok: boolean; employeeId: string | null; name: string; message: string }
 
 const isEmpty = (v: string | boolean) => v === "";
@@ -59,8 +59,11 @@ export function PublishDialog({ siteId, status, onClose }: { siteId: string; sta
     const out: PublishItem[] = [];
     for (const i of groups.changed) {
       if (i.readOnly) continue;
-      const fields = i.diffs.filter((d) => sendable(d) && fieldTick(i, d)).map((d) => d.field);
-      if (fields.length) out.push({ key: i.key, fingerprint: i.fingerprint, action: "update", fields });
+      const picked = i.diffs.filter((d) => sendable(d) && fieldTick(i, d));
+      const fields = picked.map((d) => d.field);
+      // Ticking "Clear in Square" is the explicit ask the server needs before it empties a value there.
+      const clear = picked.filter((d) => clears(d) && d.field !== "active").map((d) => d.field);
+      if (fields.length) out.push({ key: i.key, fingerprint: i.fingerprint, action: "update", fields, ...(clear.length ? { clear } : {}) });
     }
     for (const i of groups.local) if (rowTick(i)) out.push({ key: i.key, fingerprint: i.fingerprint, action: "create" });
     return out;

@@ -19,7 +19,7 @@ const at = (...ids: string[]) => ({ assignment_type: "EXPLICIT_LOCATIONS", locat
 let team: TM[] = [];
 const sent: { method: string; path: string; body: any }[] = [];
 const keys = new Map<string, string>(); // idempotency key → team member id
-let mode: "ok" | "no-write" | "lose-create-answer" = "ok";
+let mode: "ok" | "no-write" | "lose-create-answer" | "down" | "ignore-email" = "ok";
 let n = 0;
 const realFetch = globalThis.fetch;
 const json = (b: unknown, status = 200) => new Response(JSON.stringify(b), { status, headers: { "Content-Type": "application/json" } });
@@ -36,6 +36,7 @@ async function stubSquare(url: string, init?: RequestInit): Promise<Response | n
   }
   if (method !== "GET") sent.push({ method, path: p, body });
   if (mode === "no-write" && method !== "GET") return json({ errors: [{ code: "INSUFFICIENT_SCOPES", detail: "needs EMPLOYEES_WRITE" }] }, 403);
+  if (mode === "down" && method !== "GET") return new Response("bad gateway", { status: 502 });
   if (p === "/team-members" && method === "POST") {
     const existing = keys.get(body.idempotency_key);
     // Square added them, but every answer is lost on the way back (retries included).
@@ -53,7 +54,9 @@ async function stubSquare(url: string, init?: RequestInit): Promise<Response | n
     if (!t) return json({ errors: [{ code: "NOT_FOUND", detail: "no" }] }, 404);
     if (method === "PUT") {
       if (t.is_owner) return json({ errors: [{ code: "BAD_REQUEST", detail: "The account owner can't be updated." }] }, 400);
-      Object.assign(t, body.team_member);
+      const { email_address, ...rest } = body.team_member;
+      Object.assign(t, mode === "ignore-email" ? rest : body.team_member);
+      void email_address;
     }
     return json({ team_member: t });
   }
@@ -102,7 +105,7 @@ before(async () => {
     { id: "tmO", given_name: "Olga", family_name: "Owner", status: "ACTIVE", is_owner: true, assigned_locations: at("L1") },
     { id: "tmOther", given_name: "Pat", family_name: "Away", email_address: "pat@x.com", status: "ACTIVE", assigned_locations: at("L2") },
   ];
-  for (const e of [{ name: "Ana Ruiz" }, { name: "Olga Owner" }, { name: "Zed New", email: "zed@x.com", phone: "555 010 2000" }, { name: "Solo" }, { name: "Ian Idle", active: false }, { name: "Pat Away", email: "pat@x.com" }]) {
+  for (const e of [{ name: "Ana Ruiz" }, { name: "Olga Owner" }, { name: "Zed New", email: "zed@x.com", phone: "+1 555 010 2000" }, { name: "Solo" }, { name: "Ian Idle", active: false }, { name: "Pat Away", email: "pat@x.com" }]) {
     assert.equal((await call("POST", `${S()}/employees`, e)).status, 200);
   }
   // Link Ana and Olga the way a person would on the Sync screen.
@@ -258,6 +261,104 @@ describe("publish to Square", () => {
     sent.length = 0;
     const r = await publish([{ key: row.key, fingerprint: row.fingerprint, action: "update", fields: ["email"] }]);
     assert.match(r.body.results[0].message, /changed since you looked/);
+    assert.equal(sent.length, 0);
+  });
+});
+
+describe("publish: review fixes", () => {
+  test("a send that never reached Square, then the person added by hand: not added twice", async () => {
+    assert.equal((await call("POST", `${S()}/employees`, { name: "Max Hand" })).status, 200);
+    const max = await emp("Max Hand");
+    let row = rowOf(await preview(), max.id);
+    mode = "down";
+    let r = await publish([{ key: row.key, fingerprint: row.fingerprint, action: "create" }]);
+    mode = "ok";
+    assert.match(r.body.results[0].message, /didn't answer/);
+    team.push({ id: "tm_hand", given_name: "Max", family_name: "Hand", status: "ACTIVE", assigned_locations: at("L2") });
+    row = rowOf(await preview(), max.id);
+    sent.length = 0;
+    r = await publish([{ key: row.key, fingerprint: row.fingerprint, action: "create" }]);
+    assert.equal(r.body.results[0].ok, false);
+    assert.match(r.body.results[0].message, /was added to Square earlier/);
+    assert.equal(sent.length, 0);
+    assert.equal(team.filter((t) => t.given_name === "Max").length, 1);
+  });
+
+  test("someone linked under an earlier Square location isn't added again", async () => {
+    const { db } = await import("../server/db");
+    const { invalidateEmployeeCache } = await import("../server/employees");
+    const store = await db();
+    const key = `employees:${siteId}`;
+    const d = JSON.parse((await store.getSetting(key))!);
+    d.employees.push({ id: "emp_jon", name: "Jonathan Smith", role: "", active: true, pinHash: null, createdAt: "", updatedAt: "", links: { square: { externalId: "tmJ", scope: "L0", base: {}, syncedAt: "" } } });
+    await store.setSetting(key, JSON.stringify(d));
+    invalidateEmployeeCache();
+    team.push({ id: "tmJ", given_name: "Jon", family_name: "Smith", status: "ACTIVE", assigned_locations: at("L2") });
+    const row = rowOf(await preview(), "emp_jon");
+    assert.equal(row.kind, "local");
+    sent.length = 0;
+    const r = await publish([{ key: row.key, fingerprint: row.fingerprint, action: "create" }]);
+    assert.match(r.body.results[0].message, /already in Square as Jon Smith/);
+    assert.equal(sent.length, 0);
+  });
+
+  test("an empty value is only sent over Square's when the person asked to clear it", async () => {
+    team.push({ id: "tmSol", given_name: "Sol", family_name: "Oh", email_address: "sol@x.com", phone_number: "+15550109999", status: "ACTIVE", assigned_locations: at("L1") });
+    assert.equal((await call("POST", `${S()}/employees`, { name: "Sol Oh" })).status, 200);
+    let pv = await preview();
+    const m = pv.items.find((i: any) => i.key === "r:tmSol");
+    assert.ok((await call("POST", `${S()}/employee-sync/square/apply`, { items: [{ key: m.key, fingerprint: m.fingerprint, action: "link" }] })).body.results[0].ok);
+    const sol = await emp("Sol Oh");
+    let row = rowOf(await preview(), sol.id);
+    sent.length = 0;
+    let r = await publish([{ key: row.key, fingerprint: row.fingerprint, action: "update", fields: ["email", "phone"] }]);
+    assert.match(r.body.results[0].message, /Clear in Square/);
+    assert.equal(sent.length, 0);
+    assert.equal(tm("tmSol").email_address, "sol@x.com");
+    row = rowOf(await preview(), sol.id);
+    r = await publish([{ key: row.key, fingerprint: row.fingerprint, action: "update", fields: ["phone"], clear: ["phone"] }]);
+    assert.ok(r.body.results[0].ok, JSON.stringify(r.body));
+    assert.equal(tm("tmSol").phone_number, null);
+    assert.equal(tm("tmSol").email_address, "sol@x.com");
+  });
+
+  test("Square keeping its own value is reported, not called sent", async () => {
+    const zed = await emp("Zed New");
+    let row = rowOf(await preview(), zed.id);
+    // Zed's email was changed in the app in an earlier test; make sure it's outgoing.
+    if (row.diffs.find((d: any) => d.field === "email").state !== "outgoing") {
+      assert.equal((await call("PUT", `${S()}/employees/${zed.id}`, { email: "zed9@x.com" })).status, 200);
+      row = rowOf(await preview(), zed.id);
+    }
+    mode = "ignore-email";
+    const r = await publish([{ key: row.key, fingerprint: row.fingerprint, action: "update", fields: ["email"] }]);
+    mode = "ok";
+    assert.equal(r.body.results[0].ok, false);
+    assert.match(r.body.results[0].message, /kept its own email/);
+    assert.equal(rowOf(await preview(), zed.id).diffs.find((d: any) => d.field === "email").state, "outgoing", "still waiting to be sent");
+  });
+
+  test("a renamed person keeps Square's first/last split when the first name is the same", async () => {
+    team.push({ id: "tmMary", given_name: "Mary", family_name: "Ann Smith", status: "ACTIVE", assigned_locations: at("L1") });
+    assert.equal((await call("POST", `${S()}/employees`, { name: "Mary Ann Smith" })).status, 200);
+    const pv = await preview();
+    const m = pv.items.find((i: any) => i.key === "r:tmMary");
+    assert.ok((await call("POST", `${S()}/employee-sync/square/apply`, { items: [{ key: m.key, fingerprint: m.fingerprint, action: "link" }] })).body.results[0].ok);
+    const mary = await emp("Mary Ann Smith");
+    assert.equal((await call("PUT", `${S()}/employees/${mary.id}`, { name: "Mary Ann Smyth" })).status, 200);
+    const row = rowOf(await preview(), mary.id);
+    sent.length = 0;
+    const r = await publish([{ key: row.key, fingerprint: row.fingerprint, action: "update", fields: ["name"] }]);
+    assert.ok(r.body.results[0].ok, JSON.stringify(r.body));
+    assert.deepEqual(sent[0].body.team_member, { given_name: "Mary", family_name: "Ann Smyth" });
+  });
+
+  test("a phone without a country code isn't sent", async () => {
+    assert.equal((await call("POST", `${S()}/employees`, { name: "Pho Ne", phone: "555 010 3000" })).status, 200);
+    const row = rowOf(await preview(), (await emp("Pho Ne")).id);
+    sent.length = 0;
+    const r = await publish([{ key: row.key, fingerprint: row.fingerprint, action: "create" }]);
+    assert.match(r.body.results[0].message, /country code/);
     assert.equal(sent.length, 0);
   });
 });

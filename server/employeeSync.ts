@@ -45,11 +45,14 @@ export interface EmployeeProvider {
 
 export interface EmployeeWriter {
   /** One person as the provider has them now, or null if it has no such person. */
-  get(site: Site, externalId: string): Promise<{ person: RemotePerson; sharedElsewhere: boolean } | null>;
+  get(site: Site, externalId: string): Promise<{ person: RemotePerson; sharedElsewhere: boolean; firstName?: string } | null>;
   /** People anywhere in the account (every location, every status). */
   everyone(site: Site): Promise<RemotePerson[]>;
   create(site: Site, fields: SyncFields, key: string): Promise<RemotePerson>;
-  update(site: Site, externalId: string, changes: Partial<SyncFields>): Promise<RemotePerson>;
+  /** `firstName`: the provider's current first name, to keep its first/last split when the name changes. */
+  update(site: Site, externalId: string, changes: Partial<SyncFields>, firstName?: string): Promise<RemotePerson>;
+  /** Why the provider can't take this phone number, or null. */
+  phoneProblem?(phone: string): string | null;
   /** True when the provider definitely refused (nothing was written); false when the outcome is unknown. */
   refused(err: unknown): boolean;
   /** A problem with the connection itself (token, permission): stop the whole run. */
@@ -74,7 +77,7 @@ const squareWriter: EmployeeWriter = {
     const m = await getTeamMember(await squareToken(site), id);
     if (!m) return null;
     const locs = m.locations;
-    return { person: squareRemote(m), sharedElsewhere: locs === "all" || locs.some((l) => l !== site.squareLocationId) };
+    return { person: squareRemote(m), sharedElsewhere: locs === "all" || locs.some((l) => l !== site.squareLocationId), firstName: m.givenName };
   },
   async everyone(site) {
     return (await listTeamMembers(await squareToken(site), null)).map(squareRemote);
@@ -83,19 +86,29 @@ const squareWriter: EmployeeWriter = {
     const { given, family } = splitName(f.name);
     return squareRemote(await createTeamMember(await squareToken(site), { givenName: given, familyName: family, email: f.email || undefined, phone: f.phone || undefined }, site.squareLocationId, key));
   },
-  async update(site, id, c) {
+  async update(site, id, c, firstName) {
     const changes: TeamMemberChanges = {};
-    if (c.name !== undefined) { const { given, family } = splitName(c.name); changes.givenName = given; changes.familyName = family; }
+    if (c.name !== undefined) {
+      // Keep Square's first/last boundary when the first name is unchanged ("Mary" + "Ann Smyth").
+      const first = (firstName ?? "").trim().replace(/\s+/g, " ");
+      const { given, family } = first && c.name.startsWith(`${first} `) && c.name.length > first.length + 1
+        ? { given: first, family: c.name.slice(first.length + 1) }
+        : splitName(c.name);
+      changes.givenName = given; changes.familyName = family;
+    }
     if (c.email !== undefined) changes.email = c.email;
     if (c.phone !== undefined) changes.phone = c.phone;
     if (c.active !== undefined) changes.active = c.active;
     return squareRemote(await updateTeamMember(await squareToken(site), id, changes));
   },
+  // Square wants E.164 (+ and the country code).
+  phoneProblem: (phone) => (phone && !phone.startsWith("+") ? `Square needs the phone with its country code, like +1 555 010 2000. Change the phone here first.` : null),
   refused: (err) => err instanceof SquareError && typeof err.httpStatus === "number" && err.httpStatus < 500,
   fatal(err) {
     if (!(err instanceof SquareError)) return null;
     if (err.code === "UNAUTHORIZED") return err.message;
-    if (err.code === "INSUFFICIENT_SCOPES" || err.code === "FORBIDDEN" || err.httpStatus === 403) {
+    // Only a permission problem with the token stops the run; another 403 is about that one person.
+    if (err.code === "INSUFFICIENT_SCOPES") {
       return "Your Square token can't change team members. Make a token with the Employees (write) permission in the Square Developer Dashboard and connect it again in Settings → Locations.";
     }
     return null;
@@ -331,6 +344,7 @@ export async function applySync(site: Site, p: EmployeeProvider, requested: Appl
         const nowFields = fieldsOf(next);
         for (const f of ["name", "email", "phone", "active"] as SyncField[]) if (nowFields[f] === remote[f]) (prevBase as any)[f] = remote[f];
         next.links = { ...(cur.links ?? {}), [p.id]: link(item, remote, prevBase) };
+        if (next.pendingCreate?.[p.id]) { const pc = { ...next.pendingCreate }; delete pc[p.id]; next.pendingCreate = pc; }
         next.updatedAt = now;
         list = list.map((e) => (e.id === cur.id ? next : e));
         out.push({ key: req.key, ok: true, employeeId: cur.id, name: cur.name, message: [req.action === "link" ? `Linked to ${label} (${remote.name})` : `Updated from ${label}`, ...notes].join(", ") + "." });
@@ -358,8 +372,13 @@ export const publishItemSchema = z.object({
   action: z.enum(["create", "update"]),
   /** For update: the fields to send (each must be a change made in the app, or one the person chose to send). */
   fields: z.array(z.enum(["name", "email", "phone", "active"])).max(4).default([]),
+  /** Fields the person chose to empty in the provider (the app has none). */
+  clear: z.array(z.enum(["email", "phone"])).max(2).default([]),
 });
 export type PublishItem = z.infer<typeof publishItemSchema>;
+type PendingCreate = NonNullable<NonNullable<StoredEmployee["pendingCreate"]>[SyncProvider]>;
+const SYNC_FIELD_LIST: SyncField[] = ["name", "email", "phone", "active"];
+const show = (v: string | boolean) => (typeof v === "boolean" ? (v ? "active" : "inactive") : v || "none");
 
 /** A create whose answer was lost is retried with the same key within this time (Square keeps keys at least this long). */
 const PENDING_REUSE_MS = 12 * 3600_000;
@@ -401,20 +420,30 @@ export async function publishSync(site: Site, p: EmployeeProvider, requested: Pu
           if (item.kind !== "local") { fail(`${name} is already linked or matched in ${label}. Use Sync to link them.`); continue; }
           if (!app.active) { fail(`${name} is inactive here. Only active employees are added to ${label}.`); continue; }
           if (!splitName(app.name).family) { fail(`${label} needs a first and last name. Add a last name to ${name} first.`); continue; }
-          const pend = cur.pendingCreate?.[p.id];
-          const reuse = !!pend && Date.now() - Date.parse(pend.at) < PENDING_REUSE_MS;
-          if (!reuse) {
-            // Anyone with this email or name anywhere in the account? Then this is a link, not a new person.
-            everyone ??= await w.everyone(site);
-            const k = employeeKey(app.name);
-            const twin = everyone.find((r) => (app.email && r.fields.email === app.email) || employeeKey(r.fields.name) === k);
-            if (twin) {
-              fail(`${label} already has ${twin.fields.name}${twin.fields.active ? "" : " (inactive)"}${app.email && twin.fields.email === app.email ? " with the same email" : ""}. If that's ${name}, add them to this location in ${label}, then use Sync to link them.`);
-              continue;
-            }
+          const phoneProblem = w.phoneProblem?.(app.phone);
+          if (phoneProblem) { fail(phoneProblem); continue; }
+          // Linked before under another location? Then they already exist there.
+          const old = cur.links?.[p.id];
+          if (old) {
+            const there = await w.get(site, old.externalId);
+            if (there) { fail(`${name} is already in ${label} as ${there.person.fields.name}. Add them to this location in ${label}, then use Sync to link them.`); continue; }
           }
+          // Anyone with this email or name anywhere in the account (also under the details
+          // of an earlier send whose answer was lost)? Then this is a link, not a new person.
+          const pend = cur.pendingCreate?.[p.id];
+          everyone ??= await w.everyone(site);
+          const looks = [app, ...(pend?.fields ? [pend.fields] : [])];
+          const twin = everyone.find((r) => looks.some((f) => (f.email && r.fields.email === f.email) || employeeKey(r.fields.name) === employeeKey(f.name)));
+          if (twin) {
+            fail(pend
+              ? `It looks like ${name} was added to ${label} earlier, as ${twin.fields.name}. Use Sync to link them instead of adding them again.`
+              : `${label} already has ${twin.fields.name}${twin.fields.active ? "" : " (inactive)"}${app.email && twin.fields.email === app.email ? " with the same email" : ""}. If that's ${name}, add them to this location in ${label}, then use Sync to link them.`);
+            continue;
+          }
+          // Same details as a recent send whose answer was lost: same key, so it can't add them twice.
+          const reuse = !!pend && Date.now() - Date.parse(pend.at) < PENDING_REUSE_MS && JSON.stringify(pend.fields ?? null) === JSON.stringify(app);
           const key = reuse ? pend!.key : randomUUID();
-          if (!reuse) await setPending(cur.id, { key, at: new Date().toISOString() });
+          if (!reuse && !(await setPending(cur.id, { key, at: new Date().toISOString(), fields: app }))) { fail("This person is no longer in the list."); continue; }
           let created: RemotePerson;
           try { created = await w.create(site, app, key); } catch (err: any) {
             if (w.refused(err)) await setPending(cur.id, null);
@@ -425,8 +454,11 @@ export async function publishSync(site: Site, p: EmployeeProvider, requested: Pu
               : `${label} didn't answer, so it isn't known whether ${name} was added. Send again to finish: they won't be added twice.`);
             continue;
           }
-          const note = await saveLink(cur.id, created, Object.keys(app) as SyncField[], true);
-          results.push({ key: req.key, ok: true, employeeId: cur.id, name, message: `Added to ${label}${note}.` });
+          const saved = await saveLink(cur.id, created, SYNC_FIELD_LIST, true);
+          if (saved) { fail(`Added to ${label}${saved}`); continue; }
+          const kept = SYNC_FIELD_LIST.filter((f) => created.fields[f] !== app[f]);
+          if (kept.length) { fail(`Added to ${label}, but ${label} has a different ${kept.map((f) => FIELD_LABEL[f].toLowerCase()).join(" and ")}. Use Sync to review it.`); continue; }
+          results.push({ key: req.key, ok: true, employeeId: cur.id, name, message: `Added to ${label}.` });
           continue;
         }
 
@@ -438,7 +470,11 @@ export async function publishSync(site: Site, p: EmployeeProvider, requested: Pu
         const diffs = new Map(item.diffs.map((d) => [d.field, d]));
         const bad = fields.find((f) => !["outgoing", "conflict", "differs"].includes(diffs.get(f)?.state ?? ""));
         if (bad) { fail(`The ${FIELD_LABEL[bad].toLowerCase()} has nothing to send.`); continue; }
+        // Emptying a value in the provider only when the person asked for exactly that.
+        const blank = fields.find((f) => f !== "active" && app[f] === "" && item.remote![f] !== "" && !(req.clear as string[]).includes(f));
+        if (blank) { fail(`The ${FIELD_LABEL[blank].toLowerCase()} is empty here. Tick "Clear in ${label}" to remove it there, or use Sync to take ${label}'s.`); continue; }
         if (fields.includes("name") && !splitName(app.name).family) { fail(`${label} needs a first and last name. Add a last name to ${name} first.`); continue; }
+        if (fields.includes("phone") && app.phone) { const pp = w.phoneProblem?.(app.phone); if (pp) { fail(pp); continue; } }
         const now = await w.get(site, item.externalId!);
         if (!now) { fail(`${label} no longer has this person.`); continue; }
         // Each field must still be what was on screen, so nothing changed in the provider meanwhile is overwritten.
@@ -448,14 +484,22 @@ export async function publishSync(site: Site, p: EmployeeProvider, requested: Pu
         const changes: Partial<SyncFields> = {};
         for (const f of fields) (changes as any)[f] = app[f];
         let updated: RemotePerson;
-        try { updated = await w.update(site, item.externalId!, changes); } catch (err: any) {
+        try { updated = await w.update(site, item.externalId!, changes, now.firstName); } catch (err: any) {
           const fat = w.fatal(err);
           if (fat) { stopped = fat; fail(fat); continue; }
           fail(w.refused(err) ? `${label} didn't accept the change: ${err?.message ?? err}` : `${label} didn't answer. Use Sync to check what it has, then send again.`);
           continue;
         }
-        const note = await saveLink(cur.id, updated, fields, false);
-        results.push({ key: req.key, ok: true, employeeId: cur.id, name, message: `Sent ${fields.map((f) => FIELD_LABEL[f].toLowerCase()).join(", ")} to ${label}${note}.` });
+        // Only fields the provider really took count as agreed.
+        const took = fields.filter((f) => updated.fields[f] === app[f]);
+        const kept = fields.filter((f) => !took.includes(f));
+        const saved = await saveLink(cur.id, updated, took, false);
+        if (saved) { fail(`Sent to ${label}${saved}`); continue; }
+        if (kept.length) {
+          fail(`${label} kept its own ${kept.map((f) => `${FIELD_LABEL[f].toLowerCase()} (${show(updated.fields[f])})`).join(" and ")}${took.length ? `; it took the ${took.map((f) => FIELD_LABEL[f].toLowerCase()).join(", ")}` : ""}. Change it in ${label} if it should match.`);
+          continue;
+        }
+        results.push({ key: req.key, ok: true, employeeId: cur.id, name, message: `Sent ${fields.map((f) => FIELD_LABEL[f].toLowerCase()).join(", ")} to ${label}.` });
       } catch (err: any) {
         const fat = w.fatal(err);
         if (fat) { stopped = fat; fail(fat); continue; }
@@ -467,28 +511,32 @@ export async function publishSync(site: Site, p: EmployeeProvider, requested: Pu
     }
     return { results, stopped };
 
-    async function setPending(id: string, v: { key: string; at: string } | null) {
-      await mutateDirectory(site.id, (list) => {
+    /** Record (or clear) a create about to be sent. False when the employee is gone. */
+    async function setPending(id: string, v: PendingCreate | null): Promise<boolean> {
+      return mutateDirectory(site.id, (list) => {
         const e = list.find((x) => x.id === id);
-        if (!e) return { employees: list, result: null };
+        if (!e) return { employees: list, result: false };
         const pc = { ...(e.pendingCreate ?? {}) };
         if (v) pc[p.id] = v; else delete pc[p.id];
         const next = list.map((x) => (x.id === id ? { ...x, pendingCreate: pc } : x));
-        return { employees: next, result: null };
+        return { employees: next, result: true };
       });
     }
-    /** Record what the provider now holds as agreed, for the fields both sides share. */
-    async function saveLink(id: string, remote: RemotePerson, sent: SyncField[], created: boolean): Promise<string> {
+    /**
+     * Save the link with what the provider now holds as agreed: fields both sides
+     * hold the same, and `took` (sent and accepted). Returns "" or why it couldn't.
+     */
+    async function saveLink(id: string, remote: RemotePerson, took: SyncField[], created: boolean): Promise<string> {
       return mutateDirectory(site.id, (list) => {
         const e = list.find((x) => x.id === id);
-        if (!e) return { employees: list, result: ", but they had been removed here meanwhile" };
+        if (!e) return { employees: list, result: ", but they had been removed here meanwhile. Use Sync to bring them back or leave them." };
         const prev = e.links?.[p.id];
-        if (!created && (!prev || prev.externalId !== remote.externalId)) return { employees: list, result: ", but the link here changed meanwhile, so use Sync to check" };
+        if (!created && (!prev || prev.externalId !== remote.externalId)) return { employees: list, result: ", but the link here changed meanwhile. Use Sync to check." };
         const mine = fieldsOf(e);
         const base: Partial<SyncFields> = created ? {} : { ...prev!.base };
-        for (const f of ["name", "email", "phone", "active"] as SyncField[]) {
+        for (const f of SYNC_FIELD_LIST) {
           if (mine[f] === remote.fields[f]) (base as any)[f] = remote.fields[f];
-          else if (sent.includes(f)) (base as any)[f] = remote.fields[f]; // the app changed again meanwhile: that's the next outgoing change
+          else if (took.includes(f)) (base as any)[f] = remote.fields[f]; // the app changed again meanwhile: that's the next outgoing change
         }
         const pc = { ...(e.pendingCreate ?? {}) };
         delete pc[p.id];
