@@ -38,6 +38,11 @@ export interface StoredEmployee {
   phone?: string;
   /** Links to the same person in Square / Toast (server/employeeSync). Never set from the browser. */
   links?: Partial<Record<SyncProvider, SyncLink>>;
+  /**
+   * A create sent to Square / Toast whose answer hasn't been seen yet. Saved before
+   * sending, so publishing again reuses the same key and can't add them twice.
+   */
+  pendingCreate?: Partial<Record<SyncProvider, { key: string; at: string }>>;
   createdAt: string;
   updatedAt: string;
 }
