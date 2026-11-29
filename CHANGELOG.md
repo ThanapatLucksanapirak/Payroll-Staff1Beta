@@ -6,6 +6,10 @@ Settings → About, next to the matching update.
 Add an entry with every pull request: a `## YYYY-MM-DD · Title (#PR)` heading and a
 few short bullets written for the people who use the app, not for developers.
 
+## 2026-11-29 · Toast hours land on the right person (#73)
+- When you add shifts from a Toast file (CSV or PDF), people linked to Toast on the Employees page are put under the name used here, even if Toast knows them by another name. The review step lists each name it matched.
+- If a name in the file could be two different people here, nothing is guessed: the review step asks you to check their shifts.
+
 ## 2026-11-29 · Employees from Toast (#72)
 - Settings → Locations has a Toast section: enter the client ID, secret and restaurant GUID from Toast. The secret is never shown again and never goes into backups you download.
 - Employees → Sync now works with Toast too. When a location has both Square and Toast, the Sync button lists each one.

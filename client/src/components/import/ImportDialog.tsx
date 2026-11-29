@@ -62,14 +62,41 @@ export function ImportDialog({ open, onOpenChange, site, mode, initialSource, on
             )}
             {source === "square" && <SquareStep site={site} onResult={setReview} />}
             {source === "kiosk" && <KioskStep site={site} onResult={setReview} />}
-            {source === "csv" && <CsvStep onResult={setReview} />}
-            {source === "pdf" && <PdfStep site={site} onResult={setReview} />}
+            {source === "csv" && <CsvStep onResult={(r) => void withToastNames(site, r).then(setReview)} />}
+            {source === "pdf" && <PdfStep site={site} onResult={(r) => void withToastNames(site, r).then(setReview)} />}
             {source === "blank" && <BlankStep site={site} onResult={async (r) => { await onComplete(r); onOpenChange(false); setTimeout(reset, 200); }} />}
           </div>
         )}
       </DialogContent>
     </Dialog>
   );
+}
+
+/**
+ * Toast files name people as Toast does. People linked to Toast on the Employees page
+ * are put under the name used here, so their hours don't split from their pay history.
+ * Without access to the names (or Toast unreachable), the file is used as it is.
+ */
+async function withToastNames(site: Site, r: ImportResult): Promise<ImportResult> {
+  if (!r.shifts.some((s) => s.source === "toast")) return r;
+  let names: Record<string, string> = {};
+  let unsure: Record<string, string[]> = {};
+  try {
+    const got = await api<{ names: Record<string, string>; unsure?: Record<string, string[]> }>("GET", `/api/sites/${site.id}/employee-sync/toast/names`);
+    names = got.names ?? {}; unsure = got.unsure ?? {};
+  } catch { return r; }
+  const moved = new Map<string, string>();
+  const shifts = r.shifts.map((s) => {
+    const to = names[employeeKey(s.employee)];
+    if (!to) return s;
+    moved.set(s.employee, to);
+    return { ...s, employee: to };
+  });
+  const notes: string[] = [];
+  if (moved.size) notes.push(`Matched to Employees through Toast: ${[...moved].map(([from, to]) => `${from} → ${to}`).join(", ")}.`);
+  const doubt = [...new Set(r.shifts.map((s) => s.employee))].filter((n) => unsure[employeeKey(n)]?.length);
+  for (const n of doubt) notes.push(`"${n}" in this file could be ${unsure[employeeKey(n)].join(" or ")}. Check their shifts before continuing.`);
+  return notes.length ? { ...r, shifts, warnings: [...r.warnings, ...notes] } : r;
 }
 
 function SourcePicker({ onPick, showBlank, site }: { onPick: (s: ImportSource) => void; showBlank: boolean; site: Site }) {
