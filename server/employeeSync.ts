@@ -86,7 +86,7 @@ const squareProvider: EmployeeProvider = {
 
 export const providers: Partial<Record<SyncProvider, EmployeeProvider>> = { square: squareProvider };
 export function getProvider(id: string): EmployeeProvider {
-  const p = (providers as Record<string, EmployeeProvider | undefined>)[id];
+  const p = Object.hasOwn(providers, id) ? (providers as Record<string, EmployeeProvider | undefined>)[id] : undefined;
   if (!p) throw Object.assign(new Error(`${PROVIDER_LABEL[id as SyncProvider] ?? "That service"} isn't available yet.`), { status: 404 });
   return p;
 }
@@ -105,12 +105,17 @@ async function snapshot(site: Site, p: EmployeeProvider): Promise<Preview> {
   if (!status.ready) throw Object.assign(new Error(status.message ?? `${status.label} isn't ready.`), { status: 400 });
   const scope = p.scope(site);
   const employees = await listEmployees(site.id);
-  const locals: LocalPerson[] = employees.map((e) => ({ id: e.id, fields: fieldsOf(e), link: linkFor(e, p, scope), updatedAt: e.updatedAt }));
+  // A link made under another Square location / Toast restaurant isn't a link here, but
+  // it still says who this person was: matched first, so they aren't added twice.
+  const locals: LocalPerson[] = employees.map((e) => ({
+    id: e.id, fields: fieldsOf(e), link: linkFor(e, p, scope), updatedAt: e.updatedAt,
+    previous: !linkFor(e, p, scope) && e.links?.[p.id] ? e.links[p.id]!.externalId : undefined,
+  }));
   const linkedIds = locals.filter((l) => l.link).map((l) => l.link!.externalId);
   const listed = await p.list(site, linkedIds);
   const elsewhere = new Set(listed.elsewhere.map((r) => r.externalId));
   const plan = buildPlan(locals, [...listed.people, ...listed.elsewhere]);
-  const history = new Map((await nameSuggestions(site.id)).map((s) => [employeeKey(s.name), s.from]));
+  const history = await payHistory(site.id);
   const takenNames = new Map(employees.map((e) => [employeeKey(e.name), e]));
   const items: PreviewItem[] = plan.items
     // Someone linked but no longer at this location who was never linked: not ours to bring in.
@@ -118,17 +123,44 @@ async function snapshot(site: Site, p: EmployeeProvider): Promise<Preview> {
     .map((i) => {
       let blocked: string | null = null;
       let hist: string | null = null;
+      let nameWarning: string | null = null;
       if (i.kind === "new" && i.remote) {
         const taken = takenNames.get(employeeKey(i.remote.name));
         if (taken) blocked = `${taken.name} is already in the list and linked to someone else, so this person can't be added with the same name. Rename one of them first.`;
         const from = history.get(employeeKey(i.remote.name));
-        if (from) hist = `${i.remote.name} already has pay history here (${from}). Only bring them in if it's the same person.`;
+        if (from && !taken) hist = `${i.remote.name} already has pay history here (${from}). Only bring them in if it's the same person.`;
       }
-      return { ...i, blocked, history: hist, elsewhere: elsewhere.has(i.externalId ?? "") };
+      // Linked people's Square hours come in under the app's name. If pay so far was
+      // under Square's name, say so: their saved rate and advances are under that name.
+      if (i.remote && i.app && i.app.name !== i.remote.name && employeeKey(i.app.name) !== employeeKey(i.remote.name)) {
+        const from = history.get(employeeKey(i.remote.name));
+        if (from) nameWarning = `Pay history here is under "${i.remote.name}" (${from}). Once linked, ${PROVIDER_LABEL[p.id]} hours come in as "${i.app.name}". If "${i.remote.name}" is the name you pay under, rename ${i.app.name} to it on the Employees page first.`;
+      }
+      return { ...i, blocked, history: hist, nameWarning, elsewhere: elsewhere.has(i.externalId ?? "") };
     });
   const counts = { new: 0, match: 0, linked: 0, ambiguous: 0, gone: 0, local: 0 } as Plan["counts"];
   for (const i of items) counts[i.kind === "linked" && i.elsewhere ? "gone" : i.kind]++;
   return { provider: p.id, label: status.label, scopeName: status.scopeName, items, counts, skipped: listed.skipped };
+}
+
+/**
+ * Names with pay history at this location, and where it is: saved rates, rate
+ * history, advances, standing items, finalized timesheets and recent drafts.
+ */
+async function payHistory(siteId: string): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  const add = (name: unknown, from: string) => {
+    const k = employeeKey(String(name ?? ""));
+    if (k && !out.has(k)) out.set(k, from);
+  };
+  const pay = await import("./pay");
+  for (const w of await settings.getWageProfile(siteId)) add(w.name, "saved rates");
+  for (const r of Object.values(await pay.getRateHistory(siteId))) add(r.name, "rate history");
+  for (const a of await pay.getAdvances(siteId)) add(a.employee, "advances");
+  for (const r of (await pay.getPaySettings(siteId)).recurring ?? []) add((r as any).employee, "standing bonuses or deductions");
+  for (const t of await pay.finalizedFor(siteId)) for (const e of t.result.employees) add(e.name, "finalized timesheets");
+  for (const s of await nameSuggestions(siteId)) add(s.name, s.from.toLowerCase());
+  return out;
 }
 
 // ── Apply ─────────────────────────────────────────────────────────────────────
@@ -179,6 +211,11 @@ export async function applySync(site: Site, p: EmployeeProvider, requested: Appl
           fail(req.key, name, `This ${label} person is already linked to another employee.`); continue;
         }
         const remote = item.remote;
+        // The app side moved after the preview was built (someone edited them just now).
+        if (item.app && item.employeeId) {
+          const now0 = list.find((e) => e.id === item.employeeId);
+          if (now0 && JSON.stringify(fieldsOf(now0)) !== JSON.stringify(item.app)) { fail(req.key, name, "This person changed since you looked. Review them again."); continue; }
+        }
 
         if (req.action === "create") {
           if (!remote) { fail(req.key, name, `${label} no longer lists this person.`); continue; }
@@ -211,6 +248,7 @@ export async function applySync(site: Site, p: EmployeeProvider, requested: Appl
         }
         if (!remote) { fail(req.key, cur.name, `${label} no longer lists this person. You can unlink them.`, cur.id); continue; }
         if (req.action === "link" && !["match", "ambiguous"].includes(item.kind)) { fail(req.key, cur.name, "This person is already linked.", cur.id); continue; }
+        if (req.action === "link" && cur.links?.[p.id]?.scope === scope) { fail(req.key, cur.name, `${cur.name} is already linked to someone else in ${label}.`, cur.id); continue; }
         if (req.action === "update" && item.kind !== "linked") { fail(req.key, cur.name, "Link this person first.", cur.id); continue; }
 
         // Settle each field the person chose; base records what both sides now agree on.

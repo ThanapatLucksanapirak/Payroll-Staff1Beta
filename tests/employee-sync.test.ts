@@ -364,3 +364,94 @@ describe("sync endpoints", () => {
     assert.equal((await call("POST", `${S()}/employee-sync/square/preview`, undefined, "")).status, 401);
   });
 });
+
+describe("review fixes", () => {
+  test("an odd old entry elsewhere in the list doesn't block a sync", async () => {
+    const { db } = await import("../server/db");
+    const { invalidateEmployeeCache } = await import("../server/employees");
+    const store = await db();
+    const key = `employees:${siteId}`;
+    const dirNow = JSON.parse((await store.getSetting(key))!);
+    const t = "2026-01-01T00:00:00Z";
+    dirNow.employees.push({ id: "emp_legacy1", name: "Old Dup", role: "", active: false, pinHash: null, createdAt: t, updatedAt: t });
+    dirNow.employees.push({ id: "emp_legacy2", name: "old dup", role: "", active: false, pinHash: null, createdAt: t, updatedAt: t });
+    await store.setSetting(key, JSON.stringify(dirNow));
+    invalidateEmployeeCache();
+    team.push({ id: "tmF", given_name: "Fay", family_name: "Fresh", status: "ACTIVE" });
+    const pv = await preview();
+    const f = item(pv, "r:tmF");
+    const r = await apply([{ key: f.key, fingerprint: f.fingerprint, action: "create" }]);
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.ok(r.body.results[0].ok);
+  });
+
+  test("two rows can't both link to the same employee", async () => {
+    assert.equal((await call("POST", `${S()}/employees`, { name: "Gil Twin", email: "gil@x.com" })).status, 200);
+    assert.equal((await call("POST", `${S()}/employees`, { name: "Gil T", email: "gil@x.com" })).status, 200);
+    team.push({ id: "tmG1", given_name: "Gil", family_name: "Twin", email_address: "gil@x.com", status: "ACTIVE" });
+    team.push({ id: "tmG2", given_name: "Gilbert", family_name: "Twin", email_address: "gil@x.com", status: "ACTIVE" });
+    const pv = await preview();
+    const g1 = item(pv, "r:tmG1"), g2 = item(pv, "r:tmG2");
+    assert.equal(g1.kind, "ambiguous"); assert.equal(g2.kind, "ambiguous");
+    const target = (await emp("Gil Twin")).id;
+    const r = await apply([
+      { key: g1.key, fingerprint: g1.fingerprint, action: "link", employeeId: target },
+      { key: g2.key, fingerprint: g2.fingerprint, action: "link", employeeId: target },
+    ]);
+    assert.deepEqual(r.body.results.map((x: any) => x.ok), [true, false]);
+    assert.match(r.body.results[1].message, /already linked/);
+    const again = await preview();
+    assert.equal(item(again, "r:tmG1").kind, "linked");
+  });
+
+  test("an employee edited after the preview isn't overwritten", async () => {
+    assert.equal((await call("POST", `${S()}/employees`, { name: "Hal Edit" })).status, 200);
+    team.push({ id: "tmH", given_name: "Hal", family_name: "Edit", email_address: "hal@sq.com", status: "ACTIVE" });
+    const pv = await preview();
+    const hRow = item(pv, "r:tmH");
+    const hal = await emp("Hal Edit");
+    assert.equal((await call("PUT", `${S()}/employees/${hal.id}`, { email: "hal@app.com" })).status, 200);
+    const r = await apply([{ key: hRow.key, fingerprint: hRow.fingerprint, action: "link", fields: { email: "take" } }]);
+    assert.equal(r.body.results[0].ok, false);
+    assert.match(r.body.results[0].message, /changed since you looked/);
+    assert.equal((await emp("Hal Edit")).email, "hal@app.com");
+  });
+
+  test("after the Square location changes, an earlier link is matched again, not added twice", async () => {
+    const { db } = await import("../server/db");
+    const { invalidateEmployeeCache } = await import("../server/employees");
+    const store = await db();
+    const key = `employees:${siteId}`;
+    const d = JSON.parse((await store.getSetting(key))!);
+    const t = "2026-01-01T00:00:00Z";
+    d.employees.push({ id: "emp_jonathan", name: "Jonathan Smith", role: "", active: true, pinHash: null, createdAt: t, updatedAt: t, links: { square: { externalId: "tmJ", scope: "OLD_LOC", base: {}, syncedAt: t } } });
+    await store.setSetting(key, JSON.stringify(d));
+    invalidateEmployeeCache();
+    team.push({ id: "tmJ", given_name: "Jon", family_name: "Smith", status: "ACTIVE" });
+    const pv = await preview();
+    const j = item(pv, "r:tmJ");
+    assert.equal(j.kind, "match");
+    assert.equal(j.matchedBy, "previous");
+    assert.equal(j.employeeId, "emp_jonathan");
+    const r = await apply([{ key: j.key, fingerprint: j.fingerprint, action: "link" }]);
+    assert.ok(r.body.results[0].ok, JSON.stringify(r.body));
+    assert.equal((await employees()).filter((e) => /Smith/.test(e.name)).length, 1);
+  });
+
+  test("linking someone whose pay history is under Square's name warns first", async () => {
+    assert.equal((await call("POST", `${S()}/employees`, { name: "Kat Lee" })).status, 200);
+    await call("PUT", `${S()}/wages`, [{ name: "Kathy Lee", payBasis: "hourly", hourlyRate: 18 }]);
+    team.push({ id: "tmK", given_name: "Kathy", family_name: "Lee", email_address: "kat@x.com", status: "ACTIVE" });
+    const kat = await emp("Kat Lee");
+    assert.equal((await call("PUT", `${S()}/employees/${kat.id}`, { email: "kat@x.com" })).status, 200);
+    const pv = await preview();
+    const k = item(pv, "r:tmK");
+    assert.equal(k.kind, "match");
+    assert.match(k.nameWarning, /Pay history here is under "Kathy Lee"/);
+  });
+
+  test("an unknown service name is a clean 404", async () => {
+    assert.equal((await call("POST", `${S()}/employee-sync/constructor/preview`)).status, 404);
+    assert.equal((await call("POST", `${S()}/employee-sync/__proto__/preview`)).status, 404);
+  });
+});

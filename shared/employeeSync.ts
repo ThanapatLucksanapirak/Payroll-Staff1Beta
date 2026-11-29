@@ -43,6 +43,8 @@ export interface LocalPerson {
   id: string;
   fields: SyncFields;
   link: SyncLink | null;
+  /** The provider id from a link made under another location: who this person was. */
+  previous?: string;
   updatedAt: string;
 }
 
@@ -118,7 +120,7 @@ export interface PlanItem {
   employeeId: string | null;
   externalId: string | null;
   /** How the match was made, for the screen. */
-  matchedBy: "link" | "email" | "name" | null;
+  matchedBy: "link" | "previous" | "email" | "name" | null;
   app: SyncFields | null;
   remote: SyncFields | null;
   diffs: FieldDiff[];
@@ -156,7 +158,9 @@ export function buildPlan(locals: LocalPerson[], remotes: RemotePerson[]): Plan 
     let match: LocalPerson | undefined;
     let by: PlanItem["matchedBy"] = null;
     let candidates: LocalPerson[] = [];
-    if (r.fields.email) {
+    const prev = unlinked().filter((l) => l.previous === r.externalId);
+    if (prev.length === 1) { match = prev[0]; by = "previous"; }
+    if (!match && r.fields.email) {
       const hits = unlinked().filter((l) => l.fields.email && l.fields.email === r.fields.email);
       if (hits.length === 1) { match = hits[0]; by = "email"; } else if (hits.length > 1) candidates = hits;
     }
@@ -232,5 +236,7 @@ export interface PreviewItem extends PlanItem {
   history: string | null;
   /** Linked, but the provider no longer lists them at this location. */
   elsewhere: boolean;
+  /** The names differ and pay so far was under the provider's name. */
+  nameWarning: string | null;
 }
 export interface Preview { provider: SyncProvider; label: string; scopeName: string; items: PreviewItem[]; counts: Plan["counts"]; skipped: string[] }

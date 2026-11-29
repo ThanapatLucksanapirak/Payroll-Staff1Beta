@@ -74,7 +74,7 @@ export function SyncDialog({ siteId, status, employees, onClose }: {
   }, [preview]);
 
   const defaultTick = (i: PreviewItem) => {
-    if (i.kind === "new") return !!i.remote?.active && !i.blocked && !i.history && !i.readOnly;
+    if (i.kind === "new") return !!i.remote?.active && !i.blocked && !i.history;
     if (i.kind === "match") return true;
     return false;
   };
@@ -94,7 +94,6 @@ export function SyncDialog({ siteId, status, employees, onClose }: {
   const outgoing = useMemo(() => {
     const out: ApplyItem[] = [];
     for (const i of preview?.items ?? []) {
-      if (i.readOnly && i.kind !== "new") continue;
       const head = { key: i.key, fingerprint: i.fingerprint };
       if (i.kind === "new") {
         if (!ticked(i) || i.blocked || (i.history && !same[i.key])) continue;
@@ -245,8 +244,9 @@ export function SyncDialog({ siteId, status, employees, onClose }: {
               <li key={i.key} className={rowCls}>
                 <label className="flex min-h-10 cursor-pointer items-start gap-3">
                   <Checkbox className="mt-0.5" checked={ticked(i)} onCheckedChange={(v) => setTicks((t) => ({ ...t, [i.key]: !!v }))} data-testid={`checkbox-sync-${i.key}`} />
-                  <span className="min-w-0 flex-1"><span className="block truncate text-[14px] font-medium">Link {i.app?.name ?? i.remote?.name}</span><span className="block text-xs text-muted-foreground">Matched by {i.matchedBy === "email" ? "same email" : "same name"}</span></span>
+                  <span className="min-w-0 flex-1"><span className="block truncate text-[14px] font-medium">Link {i.app?.name ?? i.remote?.name}</span><span className="block text-xs text-muted-foreground">Matched by {i.matchedBy === "email" ? "same email" : i.matchedBy === "previous" ? `an earlier link to ${label}` : "same name"}</span></span>
                 </label>
+                {i.nameWarning && <p className="pl-7 text-xs text-warning" data-testid={`text-sync-name-warning-${i.key}`}>{i.nameWarning}</p>}
                 {ticked(i) && diffs.length > 0 && <div className="space-y-2 pl-7">{diffs.map((d) => diffRow(i, d))}</div>}
                 {i.readOnly && <p className="pl-7 text-xs text-muted-foreground">{i.readOnly}</p>}
               </li>
@@ -263,7 +263,8 @@ export function SyncDialog({ siteId, status, employees, onClose }: {
                 <SelectTrigger className="h-10 w-full sm:h-9 sm:w-52" aria-label={`Who is ${i.remote?.name}`} data-testid={`select-sync-${i.key}`}><SelectValue /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="skip">Skip</SelectItem>
-                  {i.candidates.map((c) => <SelectItem key={c} value={c}>{nameOf.get(c) ?? "Someone in the app"}</SelectItem>)}
+                  {/* Someone already picked for another row can't be this person too. */}
+                  {i.candidates.filter((c) => c === who[i.key] || !Object.entries(who).some(([k, v]) => k !== i.key && v === c)).map((c) => <SelectItem key={c} value={c}>{nameOf.get(c) ?? "Someone in the app"}</SelectItem>)}
                 </SelectContent>
               </Select>
             </li>
@@ -275,6 +276,7 @@ export function SyncDialog({ siteId, status, employees, onClose }: {
           {groups.changed.map((i) => (
             <li key={i.key} className={rowCls}>
               <p className="truncate text-[14px] font-medium">{i.app?.name ?? i.remote?.name}</p>
+              {i.nameWarning && <p className="text-xs text-warning">{i.nameWarning}</p>}
               <div className="space-y-2">{i.diffs.filter((d) => d.state === "incoming" || d.state === "conflict" || d.state === "differs").map((d) => diffRow(i, d))}</div>
               {i.readOnly && <p className="text-xs text-muted-foreground">{i.readOnly}</p>}
             </li>

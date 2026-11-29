@@ -137,20 +137,22 @@ async function loadFresh(siteId: string): Promise<Directory> {
 export async function mutateDirectory<T>(siteId: string, fn: (employees: StoredEmployee[]) => { employees: StoredEmployee[]; result: T } | Promise<{ employees: StoredEmployee[]; result: T }>): Promise<T> {
   return withLock(siteId, async () => {
     const dir = await loadFresh(siteId);
-    const { employees, result } = await fn(dir.employees.map((e) => ({ ...e })));
-    if (employees === dir.employees) return result;
-    const names = new Set<string>();
-    const ext = new Set<string>();
-    for (const e of employees) {
+    const given = dir.employees.map((e) => ({ ...e }));
+    const { employees, result } = await fn(given);
+    if (employees === given) return result; // nothing to change
+    // Check only what this change adds or alters, so an old odd entry elsewhere
+    // in the list can't block every sync.
+    const before = new Map(dir.employees.map((e) => [e.id, JSON.stringify(e)]));
+    const touched = employees.filter((e) => before.get(e?.id) !== JSON.stringify(e));
+    for (const e of touched) {
       if (!e || typeof e.id !== "string" || typeof e.name !== "string" || !e.name || e.name.length > 80) throw err(500, "An employee change was refused because it would have saved a bad entry. Nothing was changed.");
       const k = employeeKey(e.name);
-      if (names.has(k)) throw err(409, `${e.name} is already in the list for this location.`);
-      names.add(k);
+      const clash = employees.find((o) => o !== e && o.id !== e.id && employeeKey(o.name) === k);
+      if (clash) throw err(409, `${e.name} is already in the list for this location.`);
       for (const [p, l] of Object.entries(e.links ?? {})) {
         if (!l) continue;
-        const x = `${p}:${l.externalId}`;
-        if (ext.has(x)) throw err(409, "Two employees would be linked to the same person. Nothing was changed.");
-        ext.add(x);
+        const other = employees.find((o) => o.id !== e.id && (o.links as any)?.[p]?.externalId === l.externalId && (o.links as any)?.[p]?.scope === l.scope);
+        if (other) throw err(409, `${e.name} and ${other.name} would be linked to the same person. Nothing was changed.`);
       }
     }
     await save(siteId, { ...dir, employees });
