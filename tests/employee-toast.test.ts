@@ -319,6 +319,20 @@ describe("Toast import and publish", () => {
     assert.equal(names[employeeKey("Kimberly Lee")], "Kimmy Lee");
     assert.equal(names[employeeKey("Kim Lee")], undefined, "Kim Lee is someone else here, so it's never moved");
     assert.equal(names[employeeKey("Johnny Smith")], undefined, "same name here: nothing to map");
+
+    // Another Toast person, not linked, answers to Kimmy's legal name: never moved, and flagged.
+    staff.push({ guid: "g-kim2", firstName: "Kimberly", lastName: "Lee" });
+    let again = (await call("GET", `${S()}/employee-sync/toast/names`)).body;
+    assert.equal(again.names[employeeKey("Kimberly Lee")], undefined, "an unlinked Toast person's hours never land on a linked one");
+    assert.deepEqual(again.unsure[employeeKey("Kimberly Lee")]?.sort(), ["Kimberly Lee (in Toast, not linked)", "Kimmy Lee"]);
+
+    // Once both are linked, the shared name is still flagged with both people here.
+    const k2 = (await preview()).items.find((i: any) => i.key === "r:g-kim2");
+    const add = await apply([{ key: k2.key, fingerprint: k2.fingerprint, action: "create", sameAsHistory: true }]);
+    assert.ok(add.body.results[0].ok, JSON.stringify(add.body));
+    again = (await call("GET", `${S()}/employee-sync/toast/names`)).body;
+    assert.equal(again.names[employeeKey("Kimberly Lee")], undefined);
+    assert.deepEqual(again.unsure[employeeKey("Kimberly Lee")]?.sort(), ["Kimberly Lee", "Kimmy Lee"]);
   });
 
   test("disconnect removes the secret and the saved token", async () => {

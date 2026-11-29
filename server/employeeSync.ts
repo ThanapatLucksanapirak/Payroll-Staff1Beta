@@ -722,24 +722,34 @@ export async function toastNames(site: Site): Promise<{ names: Record<string, st
   }
   if (!linked.size) return { names: {}, unsure: {} };
   const out = new Map<string, string>();
-  const clash = new Set<string>();
-  // Names in a Toast file that could be either of two people here: the importer flags them.
+  // Names in a Toast file that could be more than one person: the importer flags them.
   const unsure = new Map<string, Set<string>>();
+  const flag = (k: string, who: string[]) => unsure.set(k, new Set([...(unsure.get(k) ?? []), ...who]));
   const byKey = new Map(everyone.map((e) => [employeeKey(e.name), e.name]));
-  for (const r of await toastWriter.everyone(site)) {
+  // Every Toast person's names (linked or not, archived too, chosen and legal): a name
+  // two Toast people answer to is never moved onto one of them.
+  const toastPeople = await toastWriter.everyone(site);
+  const owners = new Map<string, Set<string>>();
+  const who = (r: RemotePerson) => linked.get(r.externalId) ?? `${r.fields.name} (in Toast, not linked)`;
+  for (const r of toastPeople) {
+    for (const n of [r.fields.name, ...(r.otherNames ?? [])]) {
+      const k = employeeKey(n);
+      if (k) owners.set(k, new Set([...(owners.get(k) ?? []), r.externalId]));
+    }
+  }
+  const byExt = new Map(toastPeople.map((r) => [r.externalId, r]));
+  for (const r of toastPeople) {
     const app = linked.get(r.externalId);
     if (!app) continue;
     for (const n of [r.fields.name, ...(r.otherNames ?? [])]) {
       const k = employeeKey(n);
       if (!k) continue;
-      if (names.has(k)) {
-        if (byKey.get(k) !== app) unsure.set(k, new Set([...(unsure.get(k) ?? []), byKey.get(k)!, app]));
-        continue;
-      }
-      if (out.has(k) && out.get(k) !== app) clash.add(k); else out.set(k, app);
+      const others = [...(owners.get(k) ?? [])].filter((x) => x !== r.externalId);
+      if (others.length) { flag(k, [app, ...others.map((x) => who(byExt.get(x)!))]); continue; }
+      if (names.has(k)) { if (byKey.get(k) !== app) flag(k, [byKey.get(k)!, app]); continue; }
+      out.set(k, app);
     }
   }
-  for (const k of clash) { unsure.set(k, new Set([...(unsure.get(k) ?? [])])); out.delete(k); }
   return { names: Object.fromEntries(out), unsure: Object.fromEntries([...unsure].map(([k, v]) => [k, [...v]])) };
 }
 
