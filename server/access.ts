@@ -113,6 +113,8 @@ const POLICY: Rule[] = [
   // Employees → Sync (bring people in from Square / Toast): the same as managing employees.
   { method: "GET", path: /^\/sites\/[^/]+\/employee-sync$/, need: "admin", perm: "employees.manage", sites: fromParam },
   { method: "POST", path: /^\/sites\/[^/]+\/employee-sync\/[^/]+\/(preview|apply)$/, need: "admin", perm: "employees.manage", sites: fromParam },
+  // Sending changes to Square / Toast writes outside the app: owners and administrators only.
+  { method: "POST", path: /^\/sites\/[^/]+\/employee-sync\/[^/]+\/publish$/, need: "admin", sites: fromParam },
   // Two-factor sign-in for your own account
   { method: "GET", path: /^\/auth\/2fa$/, need: "user" },
   { method: "POST", path: /^\/auth\/2fa\/(setup|enable|disable|recovery-codes|forget-devices|email\/setup|email\/enable)$/, need: "user" },

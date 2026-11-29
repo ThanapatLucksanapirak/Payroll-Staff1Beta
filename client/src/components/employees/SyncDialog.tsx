@@ -8,6 +8,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
+import { Section, contact, plural, show } from "./syncParts";
 import { FIELD_LABEL, type FieldDiff, type Preview, type PreviewItem, type SyncProvider } from "@shared/employeeSync";
 
 type Choice = "later" | "keep" | "take";
@@ -16,20 +17,6 @@ type Field = FieldDiff["field"];
 export interface SyncStatus { provider: SyncProvider; label: string; connected: boolean; ready: boolean; message: string | null; scopeName: string }
 interface ApplyItem { key: string; fingerprint: string; action: "create" | "link" | "update" | "unlink"; employeeId?: string; fields?: Partial<Record<Field, "take" | "keep">>; sameAsHistory?: boolean }
 interface ApplyResult { key: string; ok: boolean; employeeId: string | null; name: string; message: string }
-
-const show = (v: string | boolean, field: Field) => (field === "active" ? (v ? "Active" : "Inactive") : v === "" ? "none" : String(v));
-const contact = (r: { email: string; phone: string } | null) => [r?.email, r?.phone].filter(Boolean).join(" · ");
-const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
-
-const Section = ({ title, count, children, hint }: { title: string; count: number; children: ReactNode; hint?: string }) => (
-  <section className="space-y-2">
-    <div>
-      <h3 className="text-[13px] font-semibold">{title} <span className="tabular font-normal text-muted-foreground">({count})</span></h3>
-      {hint && <p className="text-xs text-muted-foreground">{hint}</p>}
-    </div>
-    <ul className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/80">{children}</ul>
-  </section>
-);
 
 /** Bring people in from a connected provider (Square): preview, choose, apply. */
 export function SyncDialog({ siteId, status, employees, onClose }: {

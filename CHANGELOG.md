@@ -6,6 +6,13 @@ Settings → About, next to the matching update.
 Add an entry with every pull request: a `## YYYY-MM-DD · Title (#PR)` heading and a
 few short bullets written for the people who use the app, not for developers.
 
+## 2026-11-29 · Send employee changes to Square (#70)
+- Employees → Send to Square lists what you changed here (names, emails, phones, status) and people who are only in the app. Tick what to send and confirm. Square isn't changed until you do.
+- If the same thing was also changed in Square since you looked, that person isn't sent and the app tells you, so nothing made in Square is overwritten.
+- Adding someone to Square first checks your whole Square account, so the same person is never added twice, even if the connection drops half-way.
+- If Square keeps its own value (for example an email it won't change), the app says so instead of reporting it as sent.
+- Owners and administrators only. Your Square token needs the Employees (write) permission.
+
 ## 2026-11-29 · Bring employees in from Square (#69)
 - Employees → Sync with Square shows your Square team next to the app's list. Pick who to add, who to link to someone already here, and which changes made in Square to take. Nothing changes until you confirm.
 - When something was changed in both Square and the app, you choose which to keep. A sync never renames anyone here, because pay history follows the name.

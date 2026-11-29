@@ -8,6 +8,8 @@ const VERSION = "2025-05-21";
 export class SquareError extends Error {
   /** Square's error code, e.g. INSUFFICIENT_SCOPES. */
   code?: string;
+  /** Square's own HTTP status when it answered (unset when it never did). */
+  httpStatus?: number;
   constructor(message: string, public status = 502) { super(message); }
 }
 
@@ -52,14 +54,15 @@ async function call(token: string, path: string, init: { method?: string; body?:
     }
     let data: any = null;
     try { data = text ? JSON.parse(text) : {}; } catch { data = null; }
-    if (res.status === 401) throw new SquareError("Square rejected the access token. Reconnect Square in Settings → Locations.", 400);
-    if (res.status === 429) throw new SquareError("Square is limiting requests right now. Wait a minute and try again.", 503);
+    if (res.status === 401) throw Object.assign(new SquareError("Square rejected the access token. Reconnect Square in Settings → Locations.", 400), { httpStatus: 401, code: "UNAUTHORIZED" });
+    if (res.status === 429) throw Object.assign(new SquareError("Square is limiting requests right now. Wait a minute and try again.", 503), { httpStatus: 429, code: "RATE_LIMITED" });
     if (!data || typeof data !== "object" || Array.isArray(data)) {
       // A proxy error page or a cut-off reply: never read it as "no timecards".
       throw new SquareError(`Square sent a reply that couldn't be read (status ${res.status}). Try again in a minute.`);
     }
     if (!res.ok || data.errors) {
       const e = new SquareError(data.errors?.[0]?.detail ?? `Square returned ${res.status}`);
+      e.httpStatus = res.status;
       e.code = data.errors?.[0]?.code ?? (res.status === 403 ? "FORBIDDEN" : undefined);
       throw e;
     }
@@ -215,6 +218,8 @@ export async function pullDailySales(token: string, opts: { locationId?: string;
 export interface SquareTeamMember {
   id: string; givenName: string; familyName: string; email: string; phone: string;
   active: boolean; isOwner: boolean; updatedAt: string | null;
+  /** Square locations they're assigned to; "all" for every current and future location. */
+  locations: string[] | "all";
 }
 function toMember(tm: any): SquareTeamMember | null {
   if (!tm || typeof tm !== "object" || typeof tm.id !== "string" || !tm.id) return null;
@@ -222,20 +227,24 @@ function toMember(tm: any): SquareTeamMember | null {
     id: tm.id, givenName: String(tm.given_name ?? ""), familyName: String(tm.family_name ?? ""),
     email: String(tm.email_address ?? ""), phone: String(tm.phone_number ?? ""),
     active: tm.status !== "INACTIVE", isOwner: tm.is_owner === true, updatedAt: typeof tm.updated_at === "string" ? tm.updated_at : null,
+    locations: tm.assigned_locations?.assignment_type === "ALL_CURRENT_AND_FUTURE_LOCATIONS"
+      ? "all"
+      : (Array.isArray(tm.assigned_locations?.location_ids) ? tm.assigned_locations.location_ids.filter((x: unknown) => typeof x === "string") : []),
   };
 }
 /** Pages of team members read per list (200 each at most). */
 const MAX_TEAM_PAGES = 50;
 
 /** Everyone assigned to this Square location, active and inactive. Throws when the list would be incomplete. */
-export async function listTeamMembers(token: string, locationId: string): Promise<SquareTeamMember[]> {
-  if (!locationId) throw new SquareError("Pick the Square location for this location in Settings → Locations first.", 400);
+export async function listTeamMembers(token: string, locationId: string | null): Promise<SquareTeamMember[]> {
+  if (locationId === "") throw new SquareError("Pick the Square location for this location in Settings → Locations first.", 400);
   const out: SquareTeamMember[] = [];
   const seen = new Set<string>();
   let cursor: string | undefined;
   let pages = 0;
   do {
-    const body: any = { limit: 200, query: { filter: { location_ids: [locationId] } } };
+    // null: the whole Square account (every location, every status).
+    const body: any = locationId === null ? { limit: 200 } : { limit: 200, query: { filter: { location_ids: [locationId] } } };
     if (cursor) body.cursor = cursor;
     const data = await call(token, "/team-members/search", { method: "POST", body });
     if (data.team_members !== undefined && !Array.isArray(data.team_members)) {
@@ -263,4 +272,39 @@ export async function getTeamMember(token: string, id: string): Promise<SquareTe
     if (err instanceof SquareError && err.code === "NOT_FOUND") return null;
     throw err;
   }
+}
+
+export interface TeamMemberChanges { givenName?: string; familyName?: string; email?: string; phone?: string; active?: boolean }
+
+function teamMemberBody(c: TeamMemberChanges) {
+  const tm: any = {};
+  if (c.givenName !== undefined) tm.given_name = c.givenName;
+  if (c.familyName !== undefined) tm.family_name = c.familyName;
+  // Square clears a field sent as null.
+  if (c.email !== undefined) tm.email_address = c.email || null;
+  if (c.phone !== undefined) tm.phone_number = c.phone || null;
+  if (c.active !== undefined) tm.status = c.active ? "ACTIVE" : "INACTIVE";
+  return tm;
+}
+
+/**
+ * Add a team member at one Square location. `idempotencyKey` is saved by the
+ * caller before this is sent, so a retry after a lost answer can't add them twice.
+ */
+export async function createTeamMember(token: string, c: TeamMemberChanges & { givenName: string; familyName: string }, locationId: string, idempotencyKey: string): Promise<SquareTeamMember> {
+  const data = await call(token, "/team-members", {
+    method: "POST",
+    body: { idempotency_key: idempotencyKey, team_member: { ...teamMemberBody(c), assigned_locations: { assignment_type: "EXPLICIT_LOCATIONS", location_ids: [locationId] } } },
+  });
+  const m = toMember(data.team_member);
+  if (!m) throw new SquareError("Square sent a reply that couldn't be read. Look in Square before trying again.");
+  return m;
+}
+
+/** Change only the given fields of a team member. */
+export async function updateTeamMember(token: string, id: string, c: TeamMemberChanges): Promise<SquareTeamMember> {
+  const data = await call(token, `/team-members/${encodeURIComponent(id)}`, { method: "PUT", body: { team_member: teamMemberBody(c) } });
+  const m = toMember(data.team_member);
+  if (!m) throw new SquareError("Square sent a reply that couldn't be read. Look in Square before trying again.");
+  return m;
 }
