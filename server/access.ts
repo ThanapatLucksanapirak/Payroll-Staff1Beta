@@ -110,6 +110,9 @@ const POLICY: Rule[] = [
   { method: "GET", path: /^\/sites\/[^/]+\/employee-suggestions$/, need: "admin", perm: "employees.manage", sites: fromParam },
   { method: "POST", path: /^\/sites\/[^/]+\/employee-pins\/reveal$/, need: "admin", sites: fromParam }, // owner only (checked in the route)
   { method: "POST", path: /^\/sites\/[^/]+\/employee-pins\/generate$/, need: "admin", perm: "employees.manage", sites: fromParam },
+  // Employees → Sync (bring people in from Square / Toast): the same as managing employees.
+  { method: "GET", path: /^\/sites\/[^/]+\/employee-sync$/, need: "admin", perm: "employees.manage", sites: fromParam },
+  { method: "POST", path: /^\/sites\/[^/]+\/employee-sync\/[^/]+\/(preview|apply)$/, need: "admin", perm: "employees.manage", sites: fromParam },
   // Two-factor sign-in for your own account
   { method: "GET", path: /^\/auth\/2fa$/, need: "user" },
   { method: "POST", path: /^\/auth\/2fa\/(setup|enable|disable|recovery-codes|forget-devices|email\/setup|email\/enable)$/, need: "user" },

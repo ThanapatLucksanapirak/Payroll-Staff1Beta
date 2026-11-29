@@ -38,6 +38,7 @@ import { registerPermissionRoutes } from "./permissions";
 import { TWO_FACTOR_PUBLIC, registerTwoFactorRoutes } from "./twofactor";
 import { registerOffsiteRoutes } from "./offsite";
 import { registerPortalAdminRoutes, registerPortalRoutes } from "./portal";
+import { registerEmployeeSyncRoutes, squareNames } from "./employeeSync";
 import { registerEmailRoutes } from "./email";
 import { registerGoogleEmailRoutes } from "./emailGoogle";
 import { registerShareRoutes } from "./share";
@@ -410,7 +411,7 @@ export function registerRoutes(app: Express) {
     if (!site) return res.status(404).json({ error: "Location not found." });
     const token = await settings.getSquareToken(site.id);
     if (!token) return res.status(400).json({ error: "Square is not connected for this location. Add a token in Settings → Locations." });
-    res.json(await pullTimecards(token, { locationId: site.squareLocationId || undefined, start, end, timezone: site.rules.timezone }));
+    res.json(await pullTimecards(token, { locationId: site.squareLocationId || undefined, start, end, timezone: site.rules.timezone, names: await squareNames(site) }));
   }));
 
   // ── Import: schedule / time-entry PDFs ──────────────────────────────────────
@@ -688,6 +689,7 @@ export function registerRoutes(app: Express) {
   registerKioskFeatureAdminRoutes(app); // kiosk extras: stations, shift notes, fix requests, punch photos
   registerFaceRoutes(app); // face recognition: consent, reference photos, photo gallery
   registerPortalAdminRoutes(app); // employee portal on/off per location
+  registerEmployeeSyncRoutes(app); // Employees → Sync: bring people in from Square / Toast
 
   // ── Errors ──────────────────────────────────────────────────────────────────
   app.use("/api", (_req: Request, res: Response) => res.status(404).json({ error: "Not found." }));

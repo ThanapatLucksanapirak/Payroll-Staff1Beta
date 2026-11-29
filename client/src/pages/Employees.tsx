@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "wouter";
 import { useQuery } from "@tanstack/react-query";
-import { AlertTriangle, Camera, Dices, Download, Eye, EyeOff, Images, KeyRound, Loader2, Pencil, Plus, Search, Trash2, UserRound } from "lucide-react";
+import { AlertTriangle, Camera, Dices, Download, Eye, EyeOff, Images, KeyRound, Loader2, Pencil, Plus, RefreshCw, Search, Trash2, UserRound } from "lucide-react";
 import { useApp } from "@/context/AppData";
 import { api, errorMessage, queryClient } from "@/lib/api";
 import { can, canEdit, isAdmin } from "@/lib/roles";
@@ -21,9 +21,10 @@ import { Field } from "@/components/workspace/fields";
 import { cn } from "@/lib/utils";
 import { YtdPanel } from "@/components/pay/YtdPanel";
 import { PortalSettingsCard } from "@/components/settings/PortalSettings";
+import { SyncDialog, type SyncStatus } from "@/components/employees/SyncDialog";
 import { EmployeePhotosDialog, FaceBadge, SitePhotosDialog, useFaceSummaries } from "@/components/face/FacePhotos";
 
-export interface EmployeeRow { id: string; name: string; role: string; active: boolean; hasPin: boolean; pinViewable?: boolean; createdAt: string; updatedAt: string }
+export interface EmployeeRow { id: string; name: string; role: string; active: boolean; hasPin: boolean; email?: string; phone?: string; linked?: ("square" | "toast")[]; pinViewable?: boolean; createdAt: string; updatedAt: string }
 
 /** PINs shown to an owner after they re-enter their password; hidden again after this long. */
 const SHOW_PINS_MS = 2 * 60_000;
@@ -54,6 +55,9 @@ export function EmployeesPage() {
   const q = useQuery<EmployeeRow[]>({ queryKey: key });
   const [editing, setEditing] = useState<EmployeeRow | "new" | null>(null);
   const [importing, setImporting] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const syncQ = useQuery<{ providers: SyncStatus[] }>({ queryKey: ["/api/sites", site.id, "employee-sync"], enabled: admin });
+  const square = (syncQ.data?.providers ?? []).find((p) => p.provider === "square" && p.connected);
   const [search, setSearch] = useState("");
   const [showInactive, setShowInactive] = useState(false);
   // Owners can look up PINs (password re-entry; every look-up is logged).
@@ -126,6 +130,7 @@ export function EmployeesPage() {
             {owner && (pins
               ? <Button variant="ghost" onClick={() => setPins(null)} data-testid="button-hide-pins"><EyeOff /> Hide PINs</Button>
               : <Button variant="ghost" onClick={() => setAskPins(true)} data-testid="button-show-pins"><Eye /> Show PINs</Button>)}
+            {admin && square && <Button variant="outline" onClick={() => setSyncing(true)} data-testid="button-sync-employees"><RefreshCw /> Sync with {square.label}</Button>}
             {admin && <Button variant="ghost" onClick={() => setImporting(true)} data-testid="button-import-employees"><Download /> Import names</Button>}
             {admin && <Button onClick={() => setEditing("new")} data-testid="button-add-employee"><Plus /> Add employee</Button>}
           </>
@@ -216,6 +221,7 @@ export function EmployeesPage() {
                   <p className="truncate text-xs text-muted-foreground">{e.role || "—"}</p>
                 </div>
                 {!e.active && <Badge variant="secondary">Inactive</Badge>}
+                {e.linked?.includes("square") && <span className="hidden sm:contents"><Badge variant="secondary" data-testid={`badge-square-${e.id}`}>Square</Badge></span>}
                 {seesPhotos && <span className="hidden sm:contents"><FaceBadge summary={faceOf.get(e.id)} /></span>}
                 {pins && e.hasPin ? (
                   pins[e.id]
@@ -240,6 +246,7 @@ export function EmployeesPage() {
       <YtdPanel siteId={site.id} siteName={site.name} />
 
       {editing && <EmployeeDialog siteId={site.id} employee={editing === "new" ? null : editing} onClose={() => setEditing(null)} />}
+      {syncing && square && <SyncDialog siteId={site.id} status={square} employees={q.data ?? []} onClose={() => setSyncing(false)} />}
       {importing && <ImportNamesDialog siteId={site.id} onClose={() => setImporting(false)} />}
       {photosFor && <EmployeePhotosDialog siteId={site.id} employee={photosFor} tz={site.rules.timezone} canManage={admin} onClose={() => setPhotosFor(null)} />}
       {allPhotos && <SitePhotosDialog siteId={site.id} employees={q.data ?? []} tz={site.rules.timezone} onClose={() => setAllPhotos(false)} onOpenEmployee={(e) => { const row = (q.data ?? []).find((x) => x.id === e.id); if (row) { setAllPhotos(false); setPhotosFor(row); } }} />}
@@ -252,6 +259,8 @@ function EmployeeDialog({ siteId, employee, onClose }: { siteId: string; employe
   const { toast } = useToast();
   const [name, setName] = useState(employee?.name ?? "");
   const [role, setRole] = useState(employee?.role ?? "");
+  const [email, setEmail] = useState(employee?.email ?? "");
+  const [phone, setPhone] = useState(employee?.phone ?? "");
   const [pin, setPin] = useState("");
   const [active, setActive] = useState(employee?.active ?? true);
   const [clearPin, setClearPin] = useState(false);
@@ -263,7 +272,7 @@ function EmployeeDialog({ siteId, employee, onClose }: { siteId: string; employe
   const save = async () => {
     setBusy(true); setError(null);
     try {
-      const body: any = { name: name.trim(), role: role.trim(), active };
+      const body: any = { name: name.trim(), role: role.trim(), active, email: email.trim(), phone: phone.trim() };
       if (pin) body.pin = pin;
       else if (clearPin) body.pin = null;
       if (employee) await api("PUT", `/api/sites/${siteId}/employees/${employee.id}`, body);
@@ -293,6 +302,10 @@ function EmployeeDialog({ siteId, employee, onClose }: { siteId: string; employe
             <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); if (name.trim() && pinOk) void save(); }}>
               <Field label="Name" hint="As it appears in timesheets."><Input autoFocus value={name} maxLength={80} onChange={(e) => setName(e.target.value)} data-testid="input-employee-name" /></Field>
               <Field label="Role or title (optional)"><Input value={role} maxLength={60} onChange={(e) => setRole(e.target.value)} placeholder="e.g. Cook" /></Field>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Field label="Email (optional)"><Input type="email" value={email} maxLength={120} onChange={(e) => setEmail(e.target.value)} autoComplete="off" data-testid="input-employee-email" /></Field>
+                <Field label="Phone (optional)"><Input type="tel" value={phone} maxLength={30} onChange={(e) => setPhone(e.target.value)} autoComplete="off" data-testid="input-employee-phone" /></Field>
+              </div>
               <Field label={employee?.hasPin ? "New PIN (leave blank to keep the current one)" : "PIN (4–6 digits)"} hint={!employee?.hasPin ? "Needed only for the time clock and the staff portal. You can leave it blank." : undefined} error={!pinOk ? "Use 4 to 6 digits." : undefined}>
                 <div className="flex gap-2">
                   <Input

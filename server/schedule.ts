@@ -4,6 +4,7 @@
 //   timeoff:<siteId>                time-off entries (owner-entered now, employee requests later)
 //   schedule-settings:<siteId>      grace minutes, no-show and early clock-in rule
 //   sales:<siteId>:<YYYY-MM>        manual daily sales, by date
+import { squareNames } from "./employeeSync";
 import { randomUUID } from "node:crypto";
 import type { Express, NextFunction, Request, Response } from "express";
 import { z } from "zod";
@@ -225,11 +226,13 @@ async function squareShifts(site: Site, from: string, to: string): Promise<{ shi
   const today = todayISO(site.rules.timezone);
   const end = to > today ? today : to;
   if (end < from) return { shifts: [], message: null };
-  const k = `${site.id}|${site.squareLocationId}|${from}|${end}`;
+  const names = await squareNames(site);
+  // Linking someone in Employees → Sync changes the names timecards come in under.
+  const k = `${site.id}|${site.squareLocationId}|${from}|${end}|${[...names].join(",")}`;
   const hit = timecardCache.get(k);
   if (hit && Date.now() - hit.at < SALES_TTL) return { shifts: hit.shifts, message: null };
   try {
-    const { shifts } = await pullTimecards(token, { locationId: site.squareLocationId || undefined, start: from, end, timezone: site.rules.timezone });
+    const { shifts } = await pullTimecards(token, { locationId: site.squareLocationId || undefined, start: from, end, timezone: site.rules.timezone, names });
     if (timecardCache.size > 200) timecardCache.clear();
     timecardCache.set(k, { at: Date.now(), shifts });
     return { shifts, message: null };
