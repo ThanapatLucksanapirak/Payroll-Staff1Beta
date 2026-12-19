@@ -10,6 +10,7 @@ few short bullets written for the people who use the app, not for developers.
 - The sign-in page can show "Sign in with passkey" next to username and password. It appears once single sign-on is set up on the server, and uses your Shijiri sign-in. Your username and password keep working exactly as before.
 - It only signs in people who already have an account here, matched by their email (the notification email under Settings → Users, or a username that is an email). Anyone else is told to ask the owner. Nobody is added by signing in.
 - If two-factor sign-in is on for your account, you're still asked for your code.
+- Owners can switch that second code off for passkey sign-ins only (server setting `OIDC_TRUSTED_MFA=true`), because the passkey already is a second step: your device plus Face ID, Touch ID or its PIN. Signing in with a password still asks for the code.
 - The time clock and the employee page (My shifts & pay) are unchanged.
 - The button and the line under it use the same words as the other Shijiri apps: "Sign in with passkey" and "Your Shijiri sign-in. Uses Face ID, Touch ID or your phone. Works only on the Shijiri network."
 - Off Tailscale, "Sign in with passkey" no longer ends on the browser's "can't open the page" error. After about 6 seconds the page says "Connect this device to Tailscale to use passkey sign-in, or use your password instead." and stays where it is. If Tailscale is on, tap the button again: the second tap is never cut short.
@@ -19,6 +20,7 @@ few short bullets written for the people who use the app, not for developers.
 - The sign-in page no longer tells the browser that zooming is off. The time clock and the employee page are as before.
 - Sign-in page: the fields, the outline buttons and the "Keep me signed in" box have an edge you can see, in light and dark. The whole "Keep me signed in" line is easier to tap (44 high).
 - Sign-in page: with large text the buttons grow with their words instead of cutting them off, and "Time clock" and "My shifts & pay" sit one under the other on a narrow screen. On a tablet the line at the bottom sits under the form.
+- The sign-in service no longer needs Tailscale, so the page stopped saying so: the line under the button ends after "your phone.", and when the service doesn't answer the page says "Passkey sign-in isn't answering right now. Try again, or use your password instead."
 - The passkey button has the same person-with-key mark as the other Shijiri apps.
 - Under the password field the page now says only "Forgot it? Ask an owner to reset your password." The server command for a sole owner is in the server guide (sudo payroll help).
 - Keyboard users: the focused button, link or field now has a solid orange outline, easy to see in light and dark. The soft glow stays.

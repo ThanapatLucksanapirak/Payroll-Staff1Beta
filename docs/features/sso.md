@@ -18,13 +18,15 @@ when you come back you are signed in here.
 - **Two-factor sign-in still applies.** If your account uses a code, you are
   asked for it after the passkey. If two-factor is required for owners and
   administrators and you haven't set it up, you set it up then.
+  The owner can switch this off on the server with `OIDC_TRUSTED_MFA=true`,
+  for a sign-in service that only signs people in with a passkey (the passkey
+  is the second step). A password sign-in still asks for the code.
 - **Passwords keep working.** If the sign-in service is down, the page says so
   and you use your password.
-- **It needs Tailscale.** The sign-in service is only on the private network.
-  On a device without Tailscale the page waits about 6 seconds, then says
-  "Connect this device to Tailscale to use passkey sign-in, or use your
-  password instead." and stays on the sign-in page. If Tailscale is on, tap
-  the button again: the second tap is never cut short.
+- **If the sign-in service doesn't answer,** the page waits about 6 seconds,
+  then says "Passkey sign-in isn't answering right now. Try again, or use your
+  password instead." and stays on the sign-in page. Tap the button to try
+  again: the second tap is never cut short.
 - **Not on the time clock or the employee page.** The kiosk hostname has no
   single sign-on at all, and My shifts & pay (`/me`) still uses name and PIN.
 
@@ -40,6 +42,8 @@ OIDC_CLIENT_ID=...
 OIDC_CLIENT_SECRET=...
 # Optional. Default: https://<APP_HOST>/api/auth/oidc/callback
 OIDC_REDIRECT_URI=https://payroll.example.com/api/auth/oidc/callback
+# optional; only for a passkey-only sign-in service: don't ask for Payroll's code after it
+OIDC_TRUSTED_MFA=true
 ```
 
 Remove the three lines (and restart) to turn it off; the button goes away.
