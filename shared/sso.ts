@@ -14,3 +14,45 @@ export type SsoOutcome = keyof typeof SSO_MESSAGES | "2fa";
 
 export const ssoMessage = (code: string | null | undefined): string =>
   code && Object.prototype.hasOwnProperty.call(SSO_MESSAGES, code) ? SSO_MESSAGES[code as keyof typeof SSO_MESSAGES] : "";
+
+// ── Off Tailscale ────────────────────────────────────────────────────────────
+// The sign-in service lives on Tailscale only. Off it, the browser would wait
+// on the sign-in page for a minute and then show its own "can't open the page"
+// error. So the page waits a few seconds, stops the page that never came, and
+// says what to do. A sign-in service that answers does so in under a second.
+export const SSO_REACH_WAIT_MS = 6000;
+export const SSO_NEEDS_TAILSCALE = "Connect this device to Tailscale to use passkey sign-in, or use your password instead.";
+/** Under that note: the wait can be wrong on a slow connection, so the next tap is never cut short. */
+export const SSO_TRY_AGAIN = "Tailscale is on? Tap the button again.";
+
+/** The few things of the browser window this needs (so it can be tested without a browser). */
+export type ReachWindow = {
+  setTimeout(fn: () => void, ms: number): unknown;
+  clearTimeout(id: never): void;
+  stop(): void;
+  addEventListener(type: "pagehide", fn: () => void): void;
+  removeEventListener(type: "pagehide", fn: () => void): void;
+};
+
+/**
+ * Call right after the browser was sent to the sign-in service. If this page is
+ * still here after `waitMs`, the pending page is stopped and `onStuck` runs.
+ * Leaving the page in time calls the wait off. Returns a function that calls it off too.
+ */
+export function giveUpIfStuck(win: ReachWindow, onStuck: () => void, waitMs: number = SSO_REACH_WAIT_MS): () => void {
+  let done = false;
+  const cancel = () => {
+    if (done) return;
+    done = true;
+    win.clearTimeout(timer as never);
+    win.removeEventListener("pagehide", cancel);
+  };
+  const timer = win.setTimeout(() => {
+    if (done) return;
+    cancel();
+    win.stop();
+    onStuck();
+  }, waitMs);
+  win.addEventListener("pagehide", cancel);
+  return cancel;
+}

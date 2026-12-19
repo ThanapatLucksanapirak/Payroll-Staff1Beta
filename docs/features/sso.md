@@ -20,6 +20,11 @@ when you come back you are signed in here.
   administrators and you haven't set it up, you set it up then.
 - **Passwords keep working.** If the sign-in service is down, the page says so
   and you use your password.
+- **It needs Tailscale.** The sign-in service is only on the private network.
+  On a device without Tailscale the page waits about 6 seconds, then says
+  "Connect this device to Tailscale to use passkey sign-in, or use your
+  password instead." and stays on the sign-in page. If Tailscale is on, tap
+  the button again: the second tap is never cut short.
 - **Not on the time clock or the employee page.** The kiosk hostname has no
   single sign-on at all, and My shifts & pay (`/me`) still uses name and PIN.
 

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Clock, KeyRound, Smartphone } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -7,7 +7,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { api, errorMessage, session } from "@/lib/api";
 import { BrandPanel } from "@/components/BrandPanel";
 import { TwoFactorStep } from "@/components/TwoFactorLogin";
-import { ssoMessage } from "@shared/sso";
+import { SSO_NEEDS_TAILSCALE, SSO_TRY_AGAIN, giveUpIfStuck, ssoMessage } from "@shared/sso";
 
 type SecondStep = { kind: "verify" | "setup"; ticket: string; method?: "app" | "email"; sentTo?: string; emailError?: string };
 
@@ -38,6 +38,26 @@ export function LoginPage({ appName, setupRequired, sso = false, dbError, onDone
   const [ssoBusy, setSsoBusy] = useState(false);
   /** What came back from single sign-on (kept apart from password errors, which add a username hint). */
   const [ssoError, setSsoError] = useState("");
+  /** The sign-in service didn't answer (this device isn't on Tailscale): say so under the button. */
+  const [ssoStuck, setSsoStuck] = useState(false);
+  const stopWaiting = useRef<(() => void) | null>(null);
+
+  // Back from the sign-in service with the Back button (the browser kept this page): the button is ready again.
+  useEffect(() => {
+    const onShow = (e: PageTransitionEvent) => { if (e.persisted) { stopWaiting.current?.(); setSsoBusy(false); } };
+    window.addEventListener("pageshow", onShow);
+    return () => { window.removeEventListener("pageshow", onShow); stopWaiting.current?.(); };
+  }, []);
+
+  /** The passkey link was tapped: the browser is on its way to the sign-in service. Give up if it never gets there. */
+  const startSso = () => {
+    setSsoBusy(true);
+    setSsoError("");
+    // Once only: after the note, the next tap is never cut short.
+    if (ssoStuck) return;
+    stopWaiting.current?.();
+    stopWaiting.current = giveUpIfStuck(window, () => { setSsoBusy(false); setSsoStuck(true); });
+  };
 
   // Back from single sign-on: show what happened, or carry on to the two-factor step.
   useEffect(() => {
@@ -152,14 +172,21 @@ export function LoginPage({ appName, setupRequired, sso = false, dbError, onDone
               {/* A plain link: the server sends the browser on to the sign-in service. */}
               <a
                 href="/api/auth/oidc/start"
-                onClick={() => setSsoBusy(true)}
+                onClick={startSso}
                 aria-busy={ssoBusy || undefined}
                 className="flex h-12 w-full items-center justify-center gap-2 rounded-[10px] border border-input bg-card text-[15px] font-semibold text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/35"
                 data-testid="link-sso"
               >
                 <KeyRound className="h-[18px] w-[18px] text-muted-foreground" />{ssoBusy ? "Opening sign-in…" : "Sign in with passkey"}
               </a>
-              <p className="mt-[7px] text-[12.5px] leading-[18px] text-muted-foreground">Your Shijiri sign-in. Uses Face ID, Touch ID or your phone. Works only on the Shijiri network.</p>
+              {ssoStuck ? (
+                <>
+                  <p className="mt-[9px] rounded-[10px] bg-danger-soft px-3.5 py-2.5 text-[13px] font-medium leading-[18px] text-danger" role="alert" data-testid="text-sso-unreachable">{SSO_NEEDS_TAILSCALE}</p>
+                  <p className="mt-[7px] text-[12.5px] leading-[18px] text-muted-foreground">{SSO_TRY_AGAIN}</p>
+                </>
+              ) : (
+                <p className="mt-[7px] text-[12.5px] leading-[18px] text-muted-foreground">Your Shijiri sign-in. Uses Face ID, Touch ID or your phone. Works only on the Shijiri network.</p>
+              )}
             </>
           )}
           {!second && !setupRequired && (
