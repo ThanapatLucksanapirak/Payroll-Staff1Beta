@@ -46,6 +46,7 @@
     --destructive-foreground: 0 0% 100%;
     --border: 30 9% 89%;
     --input: 30 6% 82%;
+    --control-border: 30 4% 52%;        /* #8a8580: the edge of a sign-in field or outline button, 3.6:1 on white */
     --ring: 21 90% 48%;  /* #ea580c: solid for the focus outline (3.6:1 on white), at /35 for the halo */
     --radius: 0.75rem;
 
@@ -106,6 +107,7 @@
     --destructive-foreground: 0 0% 100%;
     --border: 25 5% 19%;
     --input: 25 5% 26%;
+    --control-border: 35 7% 51%;  /* #8a8379, 4.5:1 on the dark card */
     --ring: 15 99% 66%;
 
     --success: 135 55% 58%;

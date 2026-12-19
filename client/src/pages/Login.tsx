@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Clock, KeyRound, Smartphone } from "lucide-react";
+import { Clock, Smartphone } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -8,6 +8,15 @@ import { api, errorMessage, session } from "@/lib/api";
 import { BrandPanel } from "@/components/BrandPanel";
 import { TwoFactorStep } from "@/components/TwoFactorLogin";
 import { SSO_NEEDS_TAILSCALE, SSO_OWNERS_ONLY, SSO_TRY_AGAIN, giveUpIfStuck, ssoMessage } from "@shared/sso";
+
+/** The passkey mark every Shijiri sign-in page uses (a person with a key): the same drawing as Mission Control's. */
+function PasskeyIcon({ className }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className={className} data-testid="icon-passkey">
+      <circle cx="9" cy="7.5" r="3.5" /><path d="M3 19.5c.5-3.6 2.9-5.5 6-5.5 1.4 0 2.6.3 3.6 1" /><circle cx="17.5" cy="12.5" r="2.5" /><path d="M17.5 15v5l1.5-1.2M17.5 17.5l1.5-1" />
+    </svg>
+  );
+}
 
 type SecondStep = { kind: "verify" | "setup"; ticket: string; method?: "app" | "email"; sentTo?: string; emailError?: string };
 
@@ -98,7 +107,10 @@ export function LoginPage({ appName, setupRequired, sso = false, dbError, onDone
     : second ? (second.method === "email" ? (second.sentTo ? `Enter the code we emailed to ${second.sentTo}.` : "Enter the code we emailed you.") : "Enter the code from your authenticator app.")
     : "Sign in to Payroll by Shijiri Group.";
   const heading = setupRequired ? "Welcome" : second ? "One more step" : "Welcome back";
-  const fieldCls = "h-12 rounded-[10px] px-[14px] text-[15px] md:text-[15px]";
+  // The field edge is the sign-in page's own colour, at least 3:1 against the field and the page (WCAG 1.4.11).
+  const fieldCls = "h-12 rounded-[10px] border-control px-[14px] text-[15px] hover:border-control md:text-[15px]";
+  // Outline buttons grow with their words (text at 200%), never clip them.
+  const outlineCls = "flex items-center justify-center gap-2 rounded-[10px] border border-control bg-card px-3 py-2 text-center font-semibold text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/35";
   const labelCls = "mb-[7px] block text-[13px] font-semibold text-foreground";
 
   return (
@@ -145,7 +157,7 @@ export function LoginPage({ appName, setupRequired, sso = false, dbError, onDone
               </div>
               {setupRequired
                 ? <p className="mt-[7px] text-[12.5px] leading-[18px] text-muted-foreground">At least 8 characters.</p>
-                : <p className="mt-[7px] text-[12.5px] leading-[18px] text-muted-foreground">Forgot it? Ask an owner to reset your password. If you're the only owner, reset it on the server with <span className="font-mono text-[12px]">sudo payroll admin reset-password</span>.</p>}
+                : <p className="mt-[7px] text-[12.5px] leading-[18px] text-muted-foreground" data-testid="text-forgot-password">Forgot it? Ask an owner to reset your password.</p>}
             </div>
             {setupRequired && (
               <div>
@@ -153,15 +165,15 @@ export function LoginPage({ appName, setupRequired, sso = false, dbError, onDone
                 <Input id="pw2" type={showPw ? "text" : "password"} className={fieldCls} autoComplete="new-password" value={confirm} onChange={(e) => setConfirm(e.target.value)} data-testid="input-password-confirm" />
               </div>
             )}
-            <label className="flex min-h-6 cursor-pointer select-none items-center gap-[9px] text-[13.5px] text-foreground">
-              <Checkbox className="h-[18px] w-[18px]" checked={remember} onCheckedChange={(v) => setRemember(v === true)} data-testid="checkbox-remember" />
+            <label className="flex min-h-11 cursor-pointer select-none items-center gap-[9px] text-[13.5px] text-foreground" data-testid="label-remember">
+              <Checkbox className="h-[18px] w-[18px] border-control" checked={remember} onCheckedChange={(v) => setRemember(v === true)} data-testid="checkbox-remember" />
               Keep me signed in
             </label>
             {error && <p id="login-error" className="rounded-[10px] bg-danger-soft px-3.5 py-2.5 text-[13px] font-medium leading-[18px] text-danger" role="alert" data-testid="text-login-error">{error}</p>}
             {setupRequired && deviceTimeZone() && (
               <p className="text-[12.5px] leading-[18px] text-muted-foreground" data-testid="text-setup-timezone">Time zone: {deviceTimeZone()!.replace(/_/g, " ")}, from this device. You can change it later in Settings → Locations &amp; rules.</p>
             )}
-            <Button type="submit" size="lg" className="mt-1.5 h-12 w-full rounded-[10px] text-[15px] font-semibold" disabled={busy || !password || (setupRequired && (!setupCode.trim() || !username.trim()))} data-testid="button-login">
+            <Button type="submit" size="lg" className="mt-1.5 h-auto min-h-12 w-full whitespace-normal rounded-[10px] py-2 text-[15px] font-semibold" disabled={busy || !password || (setupRequired && (!setupCode.trim() || !username.trim()))} data-testid="button-login">
               {setupRequired ? (busy ? "Creating account…" : "Create owner account") : busy ? "Signing in…" : "Sign in"}
             </Button>
           </form>
@@ -174,10 +186,10 @@ export function LoginPage({ appName, setupRequired, sso = false, dbError, onDone
                 href="/api/auth/oidc/start"
                 onClick={startSso}
                 aria-busy={ssoBusy || undefined}
-                className="flex h-12 w-full items-center justify-center gap-2 rounded-[10px] border border-input bg-card text-[15px] font-semibold text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/35"
+                className={`${outlineCls} min-h-12 w-full text-[15px]`}
                 data-testid="link-sso"
               >
-                <KeyRound className="h-[18px] w-[18px] text-muted-foreground" />{ssoBusy ? "Opening sign-in…" : "Sign in with passkey"}
+                <PasskeyIcon className="h-[18px] w-[18px] shrink-0 text-muted-foreground" />{ssoBusy ? "Opening sign-in…" : "Sign in with passkey"}
               </a>
               {ssoStuck ? (
                 <>
@@ -195,14 +207,16 @@ export function LoginPage({ appName, setupRequired, sso = false, dbError, onDone
           {!second && !setupRequired && (
             <>
               <div className="mb-4 mt-7 flex items-center gap-3 text-[12.5px] text-muted-foreground before:h-px before:flex-1 before:bg-border after:h-px after:flex-1 after:bg-border">Not a manager?</div>
-              <div className="grid grid-cols-2 gap-2.5">
-                <a href="/kiosk" className="flex h-11 items-center justify-center gap-2 rounded-[10px] border border-input bg-card text-[13.5px] font-semibold text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/35" data-testid="link-kiosk"><Clock className="h-4 w-4 text-muted-foreground" />Time clock</a>
-                <a href="/me" className="flex h-11 items-center justify-center gap-2 rounded-[10px] border border-input bg-card text-[13.5px] font-semibold text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/35" data-testid="link-portal"><Smartphone className="h-4 w-4 text-muted-foreground" />My shifts &amp; pay</a>
+              {/* Side by side when there is room; one under the other on a narrow screen or with large text. */}
+              <div className="grid grid-cols-1 gap-2.5 [@media(min-width:20em)]:grid-cols-2">
+                <a href="/kiosk" className={`${outlineCls} min-h-11 text-[13.5px]`} data-testid="link-kiosk"><Clock className="h-4 w-4 shrink-0 text-muted-foreground" />Time clock</a>
+                <a href="/me" className={`${outlineCls} min-h-11 text-[13.5px]`} data-testid="link-portal"><Smartphone className="h-4 w-4 shrink-0 text-muted-foreground" />My shifts &amp; pay</a>
               </div>
             </>
           )}
         </div>
-        <div className="mt-8 flex flex-col gap-1 text-xs text-muted-foreground min-[861px]:mt-0 min-[861px]:flex-row min-[861px]:justify-between">
+        {/* Under the form, in its column, while the page is stacked; along the bottom of the form side on a wide screen. */}
+        <div className="mx-auto mt-8 flex w-full max-w-[380px] flex-col gap-1 text-xs text-muted-foreground min-[861px]:mt-0 min-[861px]:max-w-none min-[861px]:flex-row min-[861px]:justify-between" data-testid="login-footer">
           <span>Shijiri Group</span>
           <span>Your data stays on your own server.</span>
         </div>

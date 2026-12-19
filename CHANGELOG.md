@@ -17,6 +17,10 @@ few short bullets written for the people who use the app, not for developers.
 - If a passkey sign-in comes back with a result the page doesn't know, it now says "That sign-in didn't work. Try again, or use your password." instead of nothing.
 - The "Show" button in the password field is bigger (44 by 44), so it is easier to hit on a phone.
 - The sign-in page no longer tells the browser that zooming is off. The time clock and the employee page are as before.
+- Sign-in page: the fields, the outline buttons and the "Keep me signed in" box have an edge you can see, in light and dark. The whole "Keep me signed in" line is easier to tap (44 high).
+- Sign-in page: with large text the buttons grow with their words instead of cutting them off, and "Time clock" and "My shifts & pay" sit one under the other on a narrow screen. On a tablet the line at the bottom sits under the form.
+- The passkey button has the same person-with-key mark as the other Shijiri apps.
+- Under the password field the page now says only "Forgot it? Ask an owner to reset your password." The server command for a sole owner is in the server guide (sudo payroll help).
 - Keyboard users: the focused button, link or field now has a solid orange outline, easy to see in light and dark. The soft glow stays.
 - Owners: Settings → Users → Access keys makes a key that lets your dashboard add, change and switch off users here. The key is shown once, works only on your private network (Tailscale), can't change an owner, and can be replaced or removed at any time. Everything it does is in Settings → Activity as "Mission Control on behalf of" the person who did it.
 

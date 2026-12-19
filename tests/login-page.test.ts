@@ -50,3 +50,69 @@ test("the sign-in page's viewport tag does not forbid zooming", () => {
   assert.match(viewport, /initial-scale=1/);
   assert.doesNotMatch(viewport, /maximum-scale|user-scalable/);
 });
+
+test("the passkey button wears the shared Shijiri passkey mark (a person with a key), not a plain key", () => {
+  assert.doesNotMatch(page, /KeyRound/);
+  const start = page.indexOf('href="/api/auth/oidc/start"');
+  const link = page.slice(start, page.indexOf("</a>", start));
+  assert.ok(link.includes("Sign in with passkey"));
+  assert.ok(link.includes("<PasskeyIcon "), "the mark sits in the passkey link");
+  // The same drawing as Mission Control's #passkey symbol.
+  assert.ok(page.includes('<circle cx="9" cy="7.5" r="3.5" /><path d="M3 19.5c.5-3.6 2.9-5.5 6-5.5 1.4 0 2.6.3 3.6 1" /><circle cx="17.5" cy="12.5" r="2.5" /><path d="M17.5 15v5l1.5-1.2M17.5 17.5l1.5-1" />'));
+});
+
+test("buttons grow with their words instead of clipping them, and the two staff links stack when narrow", () => {
+  const outline = page.match(/const outlineCls = "([^"]*)"/)?.[1].split(/\s+/) ?? [];
+  assert.ok(outline.includes("py-2") && outline.includes("text-center"));
+  assert.ok(!outline.some((c) => /^h-\d/.test(c)), "no fixed height on the shared outline look");
+  for (const id of ["link-sso", "link-kiosk", "link-portal"]) {
+    const line = page.split("\n").filter((l) => l.includes(`data-testid="${id}"`) || l.includes("outlineCls} min-h-")).join("\n");
+    assert.match(line, /min-h-1[12]/, id);
+  }
+  assert.doesNotMatch(page, /"flex h-1[12] /, "no outline link keeps a fixed height");
+  const submit = page.split("\n").find((l) => l.includes('data-testid="button-login"')) ?? "";
+  assert.match(submit, /h-auto min-h-12 /);
+  assert.match(submit, /whitespace-normal/);
+  assert.ok(page.includes('className="grid grid-cols-1 gap-2.5 [@media(min-width:20em)]:grid-cols-2"'));
+});
+
+test("the footer sits in the form's column while the page is stacked", () => {
+  const footer = page.split("\n").find((l) => l.includes('data-testid="login-footer"')) ?? "";
+  assert.match(footer, /mx-auto /);
+  assert.match(footer, / max-w-\[380px\] /);
+  assert.match(footer, /min-\[861px\]:max-w-none/);
+});
+
+test("fields, outline buttons and the checkbox have an edge you can see (3:1 or better)", () => {
+  assert.match(page, /const fieldCls = "[^"]*\bborder-control\b[^"]*hover:border-control/);
+  assert.match(page, /const outlineCls = "[^"]*\bborder border-control\b/);
+  assert.match(page, /<Checkbox className="[^"]*\bborder-control\b/);
+  assert.doesNotMatch(page, /border-input/);
+  const css = fs.readFileSync(path.join(import.meta.dirname, "..", "client", "src", "index.css"), "utf8");
+  const tokens = [...css.matchAll(/--control-border:\s*(\d+) (\d+)% (\d+)%/g)].map((m) => m.slice(1).map(Number));
+  assert.equal(tokens.length, 2, "one for light, one for dark");
+  const lum = ([h, s, l]: number[]) => {
+    const a = (s / 100) * Math.min(l / 100, 1 - l / 100);
+    const f = (n: number) => { const k = (n + h / 30) % 12; const c = l / 100 - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)); return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; };
+    return 0.2126 * f(0) + 0.7152 * f(8) + 0.0722 * f(4);
+  };
+  const ratio = (x: number[], y: number[]) => { const [hi, lo] = [lum(x), lum(y)].sort((p, q) => q - p); return (hi + 0.05) / (lo + 0.05); };
+  // Light: on the white field. Dark: on the card (#1e1b19) and on the page behind it (#131110).
+  assert.ok(ratio(tokens[0], [0, 0, 100]) >= 3, `light ${ratio(tokens[0], [0, 0, 100]).toFixed(2)}`);
+  assert.ok(ratio(tokens[1], [25, 6, 11]) >= 3, `dark on card ${ratio(tokens[1], [25, 6, 11]).toFixed(2)}`);
+  assert.ok(ratio(tokens[1], [25, 8, 7]) >= 3, `dark on page ${ratio(tokens[1], [25, 8, 7]).toFixed(2)}`);
+});
+
+test("'Keep me signed in' is one 44px target: the label wraps the box and is 44px tall", () => {
+  const label = page.split("\n").find((l) => l.includes('data-testid="label-remember"')) ?? "";
+  assert.match(label, /^\s*<label className="[^"]*\bmin-h-11\b/);
+  assert.ok(page.indexOf('data-testid="checkbox-remember"') > page.indexOf('data-testid="label-remember"'));
+});
+
+test("the sign-in page does not show a server command to everyone", () => {
+  assert.doesNotMatch(page, /sudo |reset-password/);
+  assert.ok(page.includes(">Forgot it? Ask an owner to reset your password.</p>"));
+  // The command for a sole owner stays in the server guide.
+  const guide = fs.readFileSync(path.join(import.meta.dirname, "..", "deploy", "README.md"), "utf8");
+  assert.ok(guide.includes("sudo payroll admin reset-password"));
+});
