@@ -46,7 +46,7 @@
     --destructive-foreground: 0 0% 100%;
     --border: 30 9% 89%;
     --input: 30 6% 82%;
-    --ring: 21 90% 48%;  /* #ea580c, used at /35 for the halo */
+    --ring: 21 90% 48%;  /* #ea580c: solid for the focus outline (3.6:1 on white), at /35 for the halo */
     --radius: 0.75rem;
 
     /* Brand moments only (sign-in panel, portal band): ink, rice, tonal mark, muted line */
@@ -142,8 +142,8 @@
   }
   h1, h2, h3 { letter-spacing: -0.018em; }
   ::selection { background: hsl(var(--primary) / 0.18); }
-  /* Soft, visible focus for anything that doesn't define its own ring. */
-  :focus-visible { outline: 2px solid hsl(var(--ring) / 0.55); outline-offset: 2px; border-radius: 6px; }
+  /* Visible focus for anything that doesn't define its own ring: the full ring colour (3:1 or more on the page). */
+  :focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 2px; border-radius: 6px; }
   .tabular, .tabular-nums { font-variant-numeric: tabular-nums; }
   input[type="date"]::-webkit-calendar-picker-indicator,
   input[type="time"]::-webkit-calendar-picker-indicator { opacity: 0.55; cursor: pointer; }
@@ -231,3 +231,9 @@ input::-webkit-date-and-time-value { text-align: left; margin: 0; }
   [data-testid="app-shell"] { position: static; overflow: visible; display: block; }
   [data-testid="app-shell"] main { overflow: visible; }
 }
+
+/* Keyboard focus has to be easy to see (WCAG 1.4.11: 3:1 against the page). Controls carry a soft
+   halo (`focus-visible:ring-[3px] ring-ring/35`), which alone is about 1.6:1. Every control with
+   that halo also gets a solid 2px outline in the full ring colour, set 2px off the control. It
+   comes after the utilities, so it wins over their `outline-none`. */
+[class*="focus-visible:ring-ring/"]:focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 2px; }

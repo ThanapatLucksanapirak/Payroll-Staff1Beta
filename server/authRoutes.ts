@@ -62,7 +62,7 @@ export function registerAuthRoutes(app: Express) {
     // error (host names, paths) are for signed-in users.
     const st = dbStatus();
     const db = user ? st : { connected: st.connected, error: st.connected ? null : "The app can't reach its database right now. An administrator can check the server." };
-    // `sso`: whether the sign-in page shows "Sign in with a passkey" (single sign-on is set up on the server).
+    // `sso`: whether the sign-in page shows "Sign in with passkey" (single sign-on is set up on the server).
     res.json({ setupRequired: await setupRequired().catch(() => false), authenticated: !!user, appName, db, user: user ? toPublic(user) : null, sso: oidcEnabled() });
   }));
 

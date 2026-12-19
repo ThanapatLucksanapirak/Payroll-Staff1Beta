@@ -1,12 +1,12 @@
-# Sign in with a passkey (single sign-on) and dashboard access keys
+# Sign in with passkey (single sign-on) and dashboard access keys
 
 Two optional things for owners who run a sign-in service (for example Pocket ID)
 and a dashboard on their private network. Both are **off until you set them up**,
 and neither changes how anyone signs in today.
 
-## Sign in with a passkey
+## Sign in with passkey
 
-The admin sign-in page gets a second button, **Sign in with a passkey**, under
+The admin sign-in page gets a second button, **Sign in with passkey**, under
 the usual username and password. Pressing it sends you to your sign-in service;
 when you come back you are signed in here.
 

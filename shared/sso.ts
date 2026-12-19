@@ -4,7 +4,7 @@
 export const SSO_MESSAGES = {
   unknown: "Ask the owner to add you.",
   unverified: "Your email address hasn't been confirmed by the sign-in service yet. Ask the owner.",
-  unavailable: "Sign-in with a passkey is unavailable right now. Try again in a minute, or use your password.",
+  unavailable: "Passkey sign-in is unavailable right now. Try again in a minute, or use your password.",
   failed: "That sign-in didn't work. Try again, or use your password.",
   cancelled: "Sign-in was cancelled.",
   busy: "Too many attempts. Try again in a few minutes.",

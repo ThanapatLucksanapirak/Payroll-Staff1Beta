@@ -6,11 +6,13 @@ Settings → About, next to the matching update.
 Add an entry with every pull request: a `## YYYY-MM-DD · Title (#74)` heading and a
 few short bullets written for the people who use the app, not for developers.
 
-## 2026-12-19 · Sign in with a passkey, and access keys for your dashboard (#75)
-- The sign-in page can show "Sign in with a passkey" next to username and password. It appears once single sign-on is set up on the server, and uses your Shijiri sign-in. Your username and password keep working exactly as before.
+## 2026-12-19 · Sign in with passkey, and access keys for your dashboard (#75)
+- The sign-in page can show "Sign in with passkey" next to username and password. It appears once single sign-on is set up on the server, and uses your Shijiri sign-in. Your username and password keep working exactly as before.
 - It only signs in people who already have an account here, matched by their email (the notification email under Settings → Users, or a username that is an email). Anyone else is told to ask the owner. Nobody is added by signing in.
 - If two-factor sign-in is on for your account, you're still asked for your code.
 - The time clock and the employee page (My shifts & pay) are unchanged.
+- The button and the line under it use the same words as the other Shijiri apps: "Sign in with passkey" and "Your Shijiri sign-in. Uses Face ID, Touch ID or your phone. Works only on the Shijiri network."
+- Keyboard users: the focused button, link or field now has a solid orange outline, easy to see in light and dark. The soft glow stays.
 - Owners: Settings → Users → Access keys makes a key that lets your dashboard add, change and switch off users here. The key is shown once, works only on your private network (Tailscale), can't change an owner, and can be replaced or removed at any time. Everything it does is in Settings → Activity as "Mission Control on behalf of" the person who did it.
 
 ## 2026-12-19 · Updates keep working when the code is private (#74)

@@ -1,4 +1,4 @@
-// Single sign-on (OpenID Connect): the extra "Sign in with a passkey" button on
+// Single sign-on (OpenID Connect): the extra "Sign in with passkey" button on
 // the admin sign-in page. A stand-in sign-in service runs on this machine.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";

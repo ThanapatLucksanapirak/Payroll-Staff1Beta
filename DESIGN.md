@@ -127,7 +127,9 @@ sizes sm / default / lg / icon), `Badge`, `Input`, `Select`, `Switch`,
   secondary, tinted or ghost.
 - Icons: lucide only, 16px in controls (`[&_svg]:size-4`), 1.5–2 stroke. No emoji
   or Unicode glyphs as icons.
-- Every interactive element: hover, `focus-visible` ring (`ring-ring/35`, 3px),
+- Every interactive element: hover, `focus-visible` ring (a solid 2px outline in `--ring`, 2px off the
+  control, 3:1 or more on the page, plus the soft `ring-ring/35` 3px halo; the outline is added in
+  `client/src/index.css` for every control that carries the halo, so components keep their classes),
   active, disabled (`opacity-45`; a disabled primary button is a solid `muted` fill with `muted-foreground` text instead, so it stays readable), and loading where it can be slow.
 - Loading: `Skeleton` shaped like the content, not a centred spinner.
 - Empty: `EmptyState` that says what will appear and how to make it appear.

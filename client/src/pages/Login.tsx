@@ -23,7 +23,7 @@ function takeSsoOutcome(): string {
   } catch { return ""; }
 }
 
-export function LoginPage({ appName, setupRequired, sso = false, dbError, onDone }: { appName: string; setupRequired: boolean; /** Show "Sign in with a passkey" (single sign-on is set up on the server). */ sso?: boolean; dbError?: string | null; onDone: () => void }) {
+export function LoginPage({ appName, setupRequired, sso = false, dbError, onDone }: { appName: string; setupRequired: boolean; /** Show "Sign in with passkey" (single sign-on is set up on the server). */ sso?: boolean; dbError?: string | null; onDone: () => void }) {
   const [username, setUsername] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [password, setPassword] = useState("");
@@ -157,9 +157,9 @@ export function LoginPage({ appName, setupRequired, sso = false, dbError, onDone
                 className="flex h-12 w-full items-center justify-center gap-2 rounded-[10px] border border-input bg-card text-[15px] font-semibold text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/35"
                 data-testid="link-sso"
               >
-                <KeyRound className="h-[18px] w-[18px] text-muted-foreground" />{ssoBusy ? "Opening sign-in…" : "Sign in with a passkey"}
+                <KeyRound className="h-[18px] w-[18px] text-muted-foreground" />{ssoBusy ? "Opening sign-in…" : "Sign in with passkey"}
               </a>
-              <p className="mt-[7px] text-[12.5px] leading-[18px] text-muted-foreground">Uses your Shijiri sign-in. Works on devices connected to Tailscale.</p>
+              <p className="mt-[7px] text-[12.5px] leading-[18px] text-muted-foreground">Your Shijiri sign-in. Uses Face ID, Touch ID or your phone. Works only on the Shijiri network.</p>
             </>
           )}
           {!second && !setupRequired && (

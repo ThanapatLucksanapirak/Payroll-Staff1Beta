@@ -74,7 +74,7 @@ function oidcConfig(): OidcConfig | null {
   return { issuer, clientId, clientSecret };
 }
 
-/** True when the "Sign in with a passkey" button should show. */
+/** True when the "Sign in with passkey" button should show. */
 export const oidcEnabled = () => oidcConfig() !== null;
 
 /** Where the sign-in service sends people back. It must match the address registered there exactly. */
