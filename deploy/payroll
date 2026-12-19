@@ -857,6 +857,33 @@ github_tested_ok() {
   { git_anywhere ls-remote --exit-code -h "$1" "$branch" >/dev/null; } 2>&1
 }
 
+# github_token_check FILE SLUG -> prints one word:
+#   ok       GitHub accepted the token and it can see the repository
+#   bad      GitHub rejected the token (wrong, expired or revoked)
+#   norepo   the token is valid but cannot see this repository
+#   unknown  could not ask (no curl, no connection, or the answer wasn't a signed-in one)
+# Uses the GitHub API, not git: on a public repository git falls back to anonymous
+# access and accepts any token. A signed-in API answer is told apart from an
+# anonymous one by its rate limit (5000+ an hour vs 60). The token goes to curl
+# through a config on stdin, never in argv.
+github_token_check() {
+  local file="$1" slug="$2" tok head code limit
+  command -v curl >/dev/null || { echo unknown; return 0; }
+  tok="$(tr -d '[:space:]' <"$file" 2>/dev/null)"
+  # GitHub tokens are letters, digits, _ and -; anything else (quotes!) could break the curl config.
+  [[ -n "$tok" && "$tok" =~ ^[A-Za-z0-9_-]+$ ]] || { echo bad; return 0; }
+  head="$(printf 'header = "Authorization: Bearer %s"\n' "$tok" | curl -sS -o /dev/null -D - --max-time 15 -K - \
+    -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$slug" 2>/dev/null || true)"
+  code="$(sed -n 's#^HTTP/[0-9.]* \([0-9]*\).*#\1#p' <<<"$head" | tail -n1)"
+  limit="$(tr -d '\r' <<<"$head" | sed -n 's/^[Xx]-[Rr]ate[Ll]imit-[Ll]imit: *\([0-9]*\).*/\1/p' | tail -n1)"
+  case "$code" in
+    401) echo bad ;;
+    403|404) if [[ "${limit:-0}" -gt 60 ]]; then echo norepo; else echo unknown; fi ;;
+    200) if [[ "${limit:-0}" -gt 60 ]]; then echo ok; else echo unknown; fi ;;
+    *) echo unknown ;;
+  esac
+}
+
 cmd_github() {
   local sub="${1:-status}"
   [[ $# -gt 0 ]] && shift
@@ -876,10 +903,32 @@ cmd_github_status() {
   vis="$(repo_visibility "$url")"
   [[ -n "$vis" ]] && row "Visibility" "$vis"
   if err="$(github_tested_ok "$url")"; then
-    ok "This server can download updates."
-    if [[ "$vis" == public && "$(repo_auth_kind "$url")" == "no key" ]]; then
-      warn "It works only because the repository is public. Before making it private, run: sudo payroll github token   (or: sudo payroll github deploy-key)"
-    fi
+    if [[ "$vis" == private ]]; then ok "This server can download updates."; return 0; fi
+    case "$(repo_auth_kind "$url")" in
+      "no key")
+        ok "This server can download updates while the repository is public."
+        warn "It has no access of its own. Before making it private, run: sudo payroll github token   (or: sudo payroll github deploy-key)"
+        ;;
+      token)
+        case "$(github_token_check "$PAYROLL_ETC/github-token" "$(github_slug "$url")")" in
+          ok) ok "This server can download updates, and GitHub accepts its token."
+              warn "While the repository is public, GitHub can't show whether the token may read it once private. Check the token lists $(github_slug "$url") with Contents: Read-only."
+              ;;
+          bad)
+              bad "GitHub rejects the stored token (wrong, expired or revoked). Updates work now only because the repository is public."
+              fix "Fix: sudo payroll github token"
+              return 1 ;;
+          norepo)
+              bad "The stored token can't see $(github_slug "$url"). Updates will stop once the repository is private."
+              fix "Fix: give the token access to this repository, or: sudo payroll github token"
+              return 1 ;;
+          *)  ok "This server can download updates while the repository is public."
+              warn "Could not ask GitHub whether the stored token is valid, so it is not verified."
+              ;;
+        esac
+        ;;
+      *) ok "This server can download updates (deploy key)." ;;
+    esac
   else
     if [[ "$(repo_access_problem "$err")" == auth ]]; then
       bad "GitHub refuses access. Run: sudo payroll github token   (or: sudo payroll github deploy-key)"
@@ -907,6 +956,14 @@ cmd_github_token() {
   mkdir -p "$PAYROLL_ETC"
   tmp="$(mktemp "$PAYROLL_ETC/.github-token.XXXXXX")"
   chmod 600 "$tmp"; printf '%s\n' "$tok" >"$tmp"
+  # 1) The token itself, through the API (git alone accepts any token on a public repository).
+  case "$(github_token_check "$tmp" "$slug")" in
+    ok) ;;
+    bad) rm -f "$tmp"; die "GitHub rejected that token (wrong, expired or revoked). Nothing was changed." ;;
+    norepo) rm -f "$tmp"; die "That token is valid but can't see $slug. Give it access to this repository (Contents: Read-only). Nothing was changed." ;;
+    *) rm -f "$tmp"; die "Could not check the token with GitHub (no connection, or curl is missing). Nothing was changed; try again." ;;
+  esac
+  # 2) Downloading with it, the way updates do.
   if ! err="$(PAYROLL_TOKEN_FILE="$tmp" github_tested_ok "$url")"; then
     rm -f "$tmp"
     printf '%s\n' "$err" | sed 's/^/    /' | head -n 5 >&2
@@ -915,9 +972,9 @@ cmd_github_token() {
   mv -f "$tmp" "$PAYROLL_ETC/github-token"
   use_repo_url "$url"
   ok "Token saved (readable by root only). Updates now sign in to GitHub with it."
-  if [[ "$(repo_visibility "$url")" == public ]]; then
-    warn "The repository is still public, so this only proves the token is valid."
-    info "Make sure its Repository access includes $slug with Contents: Read-only, or updates stop once it is private."
+  if [[ "$(repo_visibility "$url")" != private ]]; then
+    warn "GitHub accepts the token, but while the repository is public it can't show whether the token may read it once private."
+    info "Check the token's Repository access lists $slug with Contents: Read-only. After making it private, run: sudo payroll github status"
   fi
   info "Tokens can expire: GitHub emails you a week before. Renew it with this same command."
 }

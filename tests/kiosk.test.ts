@@ -480,6 +480,9 @@ test("Android APK: the copy the updater fetched is served by the server itself (
     fs.mkdirSync(path.join(root, "kiosk-app"));
     fs.writeFileSync(path.join(root, "kiosk-app", "time-clock.apk"), "");
     assert.notEqual(apkUrl(), LOCAL_APK_PATH, "an empty file doesn't count");
+    fs.writeFileSync(path.join(root, "kiosk-app", "time-clock.apk"), "<html>not an app</html>");
+    assert.notEqual(apkUrl(), LOCAL_APK_PATH, "a file that isn't a zip doesn't count");
+    assert.equal((await call("GET", LOCAL_APK_PATH)).status, 404);
 
     const apk = Buffer.from("PK\x03\x04 fake apk body");
     fs.writeFileSync(path.join(root, "kiosk-app", "time-clock.apk"), apk);

@@ -53,8 +53,16 @@ export function localApkFile(env: NodeJS.ProcessEnv = process.env): string {
   return path.join(env.PAYROLL_ROOT || "/opt/payroll", "kiosk-app", APK_FILE);
 }
 
+/** A regular, non-empty file that starts like a zip ("PK"), as every APK does. */
 function localApkReady(file: string): boolean {
-  try { const st = fs.statSync(file); return st.isFile() && st.size > 0; } catch { return false; }
+  let fd: number | undefined;
+  try {
+    const st = fs.statSync(file);
+    if (!st.isFile() || st.size < 4) return false;
+    fd = fs.openSync(file, "r");
+    const head = Buffer.alloc(2);
+    return fs.readSync(fd, head, 0, 2, 0) === 2 && head.toString("latin1") === "PK";
+  } catch { return false; } finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
 export function apkUrl(env: NodeJS.ProcessEnv = process.env): string | null {
