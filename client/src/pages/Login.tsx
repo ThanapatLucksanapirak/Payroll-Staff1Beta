@@ -7,7 +7,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { api, errorMessage, session } from "@/lib/api";
 import { BrandPanel } from "@/components/BrandPanel";
 import { TwoFactorStep } from "@/components/TwoFactorLogin";
-import { SSO_NEEDS_TAILSCALE, SSO_TRY_AGAIN, giveUpIfStuck, ssoMessage } from "@shared/sso";
+import { SSO_NEEDS_TAILSCALE, SSO_OWNERS_ONLY, SSO_TRY_AGAIN, giveUpIfStuck, ssoMessage } from "@shared/sso";
 
 type SecondStep = { kind: "verify" | "setup"; ticket: string; method?: "app" | "email"; sentTo?: string; emailError?: string };
 
@@ -141,7 +141,7 @@ export function LoginPage({ appName, setupRequired, sso = false, dbError, onDone
               <Label htmlFor="pw" className={labelCls}>{setupRequired ? "New password" : "Password"}</Label>
               <div className="relative">
                 <Input id="pw" type={showPw ? "text" : "password"} className={`${fieldCls} pr-[68px]`} autoComplete={setupRequired ? "new-password" : "current-password"} value={password} onChange={(e) => setPassword(e.target.value)} aria-invalid={!!error || undefined} aria-describedby={error ? "login-error" : undefined} data-testid="input-password" />
-                <button type="button" onClick={() => setShowPw((v) => !v)} aria-pressed={showPw} className="absolute right-1.5 top-1.5 h-9 rounded-lg px-2.5 text-[13px] font-semibold text-primary hover:underline hover:underline-offset-4 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/35" data-testid="button-show-password">{showPw ? "Hide" : "Show"}</button>
+                <button type="button" onClick={() => setShowPw((v) => !v)} aria-pressed={showPw} className="absolute right-0.5 top-0.5 h-11 min-w-11 rounded-lg px-2.5 text-[13px] font-semibold text-primary hover:underline hover:underline-offset-4 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/35" data-testid="button-show-password">{showPw ? "Hide" : "Show"}</button>
               </div>
               {setupRequired
                 ? <p className="mt-[7px] text-[12.5px] leading-[18px] text-muted-foreground">At least 8 characters.</p>
@@ -185,7 +185,10 @@ export function LoginPage({ appName, setupRequired, sso = false, dbError, onDone
                   <p className="mt-[7px] text-[12.5px] leading-[18px] text-muted-foreground">{SSO_TRY_AGAIN}</p>
                 </>
               ) : (
-                <p className="mt-[7px] text-[12.5px] leading-[18px] text-muted-foreground">Your Shijiri sign-in. Uses Face ID, Touch ID or your phone. Works only on the Shijiri network.</p>
+                <>
+                  <p className="mt-[7px] text-[12.5px] leading-[18px] text-muted-foreground">Your Shijiri sign-in. Uses Face ID, Touch ID or your phone. Works only on the Shijiri network.</p>
+                  <p className="mt-[3px] text-[12.5px] leading-[18px] text-muted-foreground" data-testid="text-sso-owners-only">{SSO_OWNERS_ONLY}</p>
+                </>
               )}
             </>
           )}

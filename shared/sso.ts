@@ -12,8 +12,20 @@ export const SSO_MESSAGES = {
 
 export type SsoOutcome = keyof typeof SSO_MESSAGES | "2fa";
 
+/**
+ * The line for an outcome. A code this page doesn't know (an older or newer server, a hand-typed
+ * address) still gets the general line: coming back from sign-in and seeing nothing is a dead end.
+ */
 export const ssoMessage = (code: string | null | undefined): string =>
-  code && Object.prototype.hasOwnProperty.call(SSO_MESSAGES, code) ? SSO_MESSAGES[code as keyof typeof SSO_MESSAGES] : "";
+  !code || code === "2fa" ? ""
+    : Object.prototype.hasOwnProperty.call(SSO_MESSAGES, code) ? SSO_MESSAGES[code as keyof typeof SSO_MESSAGES]
+    : SSO_MESSAGES.failed;
+
+/**
+ * Under the passkey button. The sign-in service lets only the owners group into Payroll, and it
+ * stops everyone else on its own page, with no way back here. So say it before the tap.
+ */
+export const SSO_OWNERS_ONLY = "Owners only for now. Managers: use your username and password.";
 
 // ── Off Tailscale ────────────────────────────────────────────────────────────
 // The sign-in service lives on Tailscale only. Off it, the browser would wait
