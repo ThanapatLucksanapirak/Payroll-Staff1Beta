@@ -119,3 +119,22 @@ jobs:
           fi
           gh release upload time-clock-apk time-clock.apk --clobber
           echo "APK: https://github.com/$GH_REPO/releases/download/time-clock-apk/time-clock.apk" >> "$GITHUB_STEP_SUMMARY"
+      # Also commit it to the android-apk branch: installed servers fetch that
+      # branch with their own GitHub access, so the kiosk's download button keeps
+      # working when the repository is private (see deploy/lib/common.sh).
+      - name: Publish the APK on the android-apk branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION_CODE: ${{ inputs.versionCode }}
+          VERSION_NAME: ${{ inputs.versionName }}
+        run: |
+          mkdir branch && cp time-clock.apk branch/ && cd branch
+          git init -q -b android-apk
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add time-clock.apk
+          git commit -q -m "Time Clock Android app $VERSION_NAME ($VERSION_CODE) from $GITHUB_SHA"
+          # One commit only (force-pushed), so old APKs don't pile up in the repository.
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $auth" \
+            push -q --force "https://github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/android-apk

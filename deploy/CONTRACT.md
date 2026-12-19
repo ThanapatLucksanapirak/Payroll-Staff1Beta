@@ -14,6 +14,8 @@ Target: Debian 12+ / Ubuntu 22.04+ (amd64, arm64), systemd, run as root.
 | /usr/local/bin/payroll -> /opt/payroll/deploy/payroll | admin CLI |
 | /etc/payroll/payroll.env | EnvironmentFile (mode 640 root:payroll) |
 | /etc/payroll/github-token | optional read-only token for a private repo (mode 600) |
+| /etc/payroll/deploy_key, deploy_key.pub | optional read-only SSH deploy key for a private repo (used when REPO_URL is git@github.com:…) |
+| /opt/payroll/kiosk-app/time-clock.apk, .sha | Android app copied from the `android-apk` branch on each update check; served at /api/kiosk/app/time-clock.apk |
 | /var/lib/payroll/ | DATA_DIR (owned by payroll:payroll, mode 750) |
 | /var/lib/payroll/update-request | touching this asks root to run `payroll update` (payroll-update.path) |
 | /var/lib/payroll/update-status.json | {"state":"idle|checking|updating|ok|failed|rolled_back","from":"sha","to":"sha","at":"ISO","message":"..."} |

@@ -134,7 +134,7 @@ as_payroll() {
 # Runs git with stored credentials. The token travels in the environment (not argv,
 # which other local users could read with ps).
 _git_auth() {
-  local tok="$PAYROLL_ETC/github-token" b64=""
+  local tok="${PAYROLL_TOKEN_FILE:-$PAYROLL_ETC/github-token}" b64=""
   if [[ -s "$tok" ]]; then
     b64="$(printf 'x-access-token:%s' "$(tr -d '\r\n' <"$tok")" | base64 -w0)"
     GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="Authorization: Basic $b64" \
@@ -156,6 +156,53 @@ git_repo() { _git_auth -C "$PAYROLL_REPO_DIR" "$@"; }
 
 # git_anywhere <args...> -- same auth, no -C (for clone / ls-remote).
 git_anywhere() { _git_auth "$@"; }
+
+# git@github.com:owner/repo.git <-> https://github.com/owner/repo.git (anything else unchanged).
+ssh_to_https() {
+  if [[ "$1" =~ ^(git@github\.com:|ssh://git@github\.com/)([^/]+)/([^/]+)$ ]]; then
+    echo "https://github.com/${BASH_REMATCH[2]}/${BASH_REMATCH[3]%.git}.git"
+  else echo "$1"; fi
+}
+github_slug() {
+  local m='^(https://([^@/]+@)?github\.com/|git@github\.com:|ssh://git@github\.com/)([^/]+)/([^/]+)$'
+  if [[ "$1" =~ $m ]]; then local r="${BASH_REMATCH[4]%/}"; echo "${BASH_REMATCH[3]}/${r%.git}"; fi
+}
+
+# repo_access_problem <git stderr>  -> "auth", "network" or "" (something else).
+repo_access_problem() {
+  local e="$1"
+  if grep -qiE 'could not read Username|Authentication failed|Invalid username|Permission denied \(publickey|Repository not found|repository .* not found|HTTP 40[134]|returned error: 40[134]' <<<"$e"; then echo auth
+  elif grep -qiE 'Could not resolve|Failed to connect|Connection (timed out|refused|reset)|Network is unreachable|Operation timed out|unable to access' <<<"$e"; then echo network
+  fi
+}
+
+# The message the app shows (Settings → Software update) when GitHub turned this server away.
+REPO_AUTH_MESSAGE="GitHub would not let this server download updates: the repository is private and this server has no access, or its token expired. On the server, run: sudo payroll github token   (or: sudo payroll github deploy-key)"
+
+# ── Android app file for the kiosk's download button ─────────────────────────
+# The "Android app (Time Clock)" workflow commits the signed APK to the branch
+# below. Fetching it with the same credentials as updates means the download
+# keeps working when the repository is private; the app serves the copy from
+# $PAYROLL_APK_DIR (root-owned, outside the data folder). Best effort: never fails.
+PAYROLL_APK_BRANCH="android-apk"
+PAYROLL_APK_DIR="$PAYROLL_ROOT/kiosk-app"
+sync_kiosk_apk() {
+  local sha have tmp
+  git_repo fetch --quiet origin "+refs/heads/$PAYROLL_APK_BRANCH:refs/remotes/origin/$PAYROLL_APK_BRANCH" >/dev/null 2>&1 || return 0
+  sha="$(git_repo rev-parse --verify --quiet "refs/remotes/origin/$PAYROLL_APK_BRANCH^{commit}" 2>/dev/null)" || return 0
+  have="$(cat "$PAYROLL_APK_DIR/.sha" 2>/dev/null || true)"
+  [[ -n "$sha" && "$sha" != "$have" ]] || return 0
+  mkdir -p "$PAYROLL_APK_DIR" && chmod 755 "$PAYROLL_APK_DIR" || return 0
+  tmp="$(mktemp "$PAYROLL_APK_DIR/.apk.XXXXXX")" || return 0
+  # An APK is a zip file: it starts with "PK".
+  if git_repo show "$sha:time-clock.apk" >"$tmp" 2>/dev/null && [[ "$(head -c2 "$tmp")" == PK ]]; then
+    chmod 644 "$tmp" && mv -f "$tmp" "$PAYROLL_APK_DIR/time-clock.apk" && echo "$sha" >"$PAYROLL_APK_DIR/.sha"
+    info "Android app for the kiosk download button: updated"
+  else
+    rm -f "$tmp"
+  fi
+  return 0
+}
 
 # ── Releases ──────────────────────────────────────────────────────────────────
 current_release() { [[ -L "$PAYROLL_CURRENT" ]] && readlink -f "$PAYROLL_CURRENT" || true; }

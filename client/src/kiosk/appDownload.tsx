@@ -42,7 +42,7 @@ export function useAndroidAppDownload(): string | null {
     let live = true;
     fetch("/api/kiosk/app", { cache: "no-store" })
       .then((r) => (r.ok ? r.json() : null))
-      .then((j) => { if (live && typeof j?.url === "string" && /^https?:\/\//.test(j.url)) setUrl(j.url); })
+      .then((j) => { if (live && typeof j?.url === "string" && /^(https?:\/\/|\/api\/kiosk\/app\/)/.test(j.url)) setUrl(j.url); })
       .catch(() => { /* offline: no button */ });
     return () => { live = false; };
   }, []);
