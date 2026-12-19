@@ -923,7 +923,7 @@ cmd_github_token() {
 }
 
 cmd_github_deploy_key() {
-  local url slug i go err
+  local url slug i _go err
   url="$(repo_url_or_die)"
   [[ -n "$(github_slug "$url")" ]] || die "Deploy keys are for GitHub repositories; REPO_URL is $url."
   slug="$(github_slug "$url")"
@@ -936,7 +936,7 @@ cmd_github_deploy_key() {
   printf '\n    Add this key at %shttps://github.com/%s/settings/keys/new%s\n' "$C_BOLD" "$slug" "$C_RESET"
   printf '    (title: payroll server, leave "Allow write access" unticked)\n\n    %s\n\n' "$(cat "$PAYROLL_ETC/deploy_key.pub")"
   for i in 1 2 3 4 5; do
-    go=""; ask go "Press Enter once the key is added" ""
+    _go=""; ask _go "Press Enter once the key is added" ""
     if err="$(github_tested_ok "$url")"; then
       use_repo_url "$url"
       rm -f "$PAYROLL_ETC/github-token"
