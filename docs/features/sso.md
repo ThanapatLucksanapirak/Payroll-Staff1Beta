@@ -50,6 +50,24 @@ OIDC_TRUSTED_MFA=true
 
 Remove the three lines (and restart) to turn it off; the button goes away.
 
+### One account, one person
+
+The first time someone signs in with their passkey, their account here
+remembers who they are at the sign-in service (the token's `sub`, never shown
+in the app). From then on the account is found by that person, not by the
+email: it still works if their email changes there, and someone else who is
+later given the same email at the sign-in service is refused ("Ask the owner
+to add you"; Settings → Activity says "account is linked to another sign-in").
+This holds with or without `OIDC_AUTO_CREATE`. Linking writes nothing else:
+the role, the locations and open sessions stay as they are. When Payroll's own
+two-factor code is still asked for, the account is linked by the first sign-in
+that needs no code (a remembered device, or `OIDC_TRUSTED_MFA=true`).
+
+If a person's identity at the sign-in service is ever deleted and made again,
+their old account here no longer accepts them: add a new account for them (or
+let `OIDC_AUTO_CREATE` do it after switching the old one off and changing its
+email).
+
 ### Adding people automatically
 
 By default a passkey only signs in people who already have an account here.

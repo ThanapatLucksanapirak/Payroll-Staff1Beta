@@ -284,6 +284,24 @@ export async function createUserFromSignIn(input: { sub: string; email: string; 
   });
 }
 
+/**
+ * Remember which person at the sign-in service this account belongs to, the first time they sign
+ * in by email, so later sign-ins go by that person and not by whoever holds the email then.
+ * Only the link is written: the role, the sites and open sessions stay as they are.
+ * "other" means the account already belongs to someone else, or this person already has another account.
+ */
+export async function linkUserToSignIn(id: string, sub: string): Promise<"linked" | "already" | "other" | "skipped"> {
+  if (!sub || sub.length > 300) return "skipped";
+  return mutate((all) => {
+    const u = all.find((x) => x.id === id);
+    if (!u) return "other" as const;
+    if (u.oidcSub) return u.oidcSub === sub ? ("already" as const) : ("other" as const);
+    if (all.some((x) => x.oidcSub === sub)) return "other" as const;
+    u.oidcSub = sub;
+    return "linked" as const;
+  });
+}
+
 /** Record a sign-in that didn't go through authenticate (single sign-on). */
 export async function markSignedIn(user: UserRecord): Promise<UserRecord> {
   const now = new Date().toISOString();

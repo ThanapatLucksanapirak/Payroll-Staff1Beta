@@ -141,7 +141,8 @@ const baseClaims = (nonce: string, extra: Record<string, unknown> = {}) => ({
 async function sso(jar: Jar, email: string, tweak: { claims?: Record<string, unknown>; idToken?: (claims: Record<string, unknown>) => string } = {}) {
   const s = await start(jar);
   const code = "code-" + randomBytes(6).toString("hex");
-  const claims = baseClaims(s.nonce, { email, email_verified: true, ...(tweak.claims ?? {}) });
+  // One person at the sign-in service per email unless the test says otherwise: an account is linked to its person on the first sign-in.
+  const claims = baseClaims(s.nonce, { sub: "sub-of-" + email.trim().toLowerCase(), email, email_verified: true, ...(tweak.claims ?? {}) });
   grants.set(code, { claims, challenge: s.challenge, redirectUri: s.redirectUri, idToken: tweak.idToken?.(claims) });
   const r = await go(jar, "GET", `/api/auth/oidc/callback?code=${code}&state=${encodeURIComponent(s.state)}`);
   return { ...r, start: s };
@@ -757,7 +758,7 @@ test("OIDC_AUTO_CREATE=true: only the owners group is added as Administrator, ne
       assert.equal((await sso(j, `almost${i}@example.com`, { claims: { sub: `sub-almost-${i}`, preferred_username: `almost${i}`, groups } })).location, "/");
       assert.equal((await signedIn(j)).body.role, "viewer", JSON.stringify(groups));
     }
-    assert.ok(!(await users.listUsers({ fresh: true })).some((u) => u.role === "owner" && u.oidcSub), "a sign-in never makes an owner");
+    assert.deepEqual((await users.listUsers({ fresh: true })).filter((u) => u.role === "owner").map((u) => u.username), ["boss"], "a sign-in never makes an owner");
   });
 });
 
@@ -845,5 +846,89 @@ test("OIDC_AUTO_CREATE=true: groups and the name are read from the userinfo addr
       const me2 = (await signedIn(j)).body;
       assert.deepEqual([me2.username, me2.role], ["late2", "viewer"]);
     } finally { userinfo = null; }
+  });
+});
+
+// ── An account belongs to one person at the sign-in service ─────────────────
+test("an account made by hand is linked to its person on the first sign-in by email; nothing else about it changes and nobody is signed out", async () => {
+  await withAutoCreate(async () => {
+    const made = await users.createUser(null, { username: "linkme", displayName: "Link Me", password: "linkme password 1", role: "manager", notificationEmail: "linkme@example.com" });
+    assert.equal(made.oidcSub, undefined);
+    const rest = (u: Record<string, unknown>) => { const { oidcSub: _o, lastLoginAt: _l, ...r } = u; return JSON.stringify(r); };
+    const before = (await users.listUsers({ fresh: true })).find((u) => u.id === made.id)!;
+    const a: Jar = new Map();
+    assert.equal((await sso(a, "LinkMe@Example.com", { claims: { sub: "sub-linkme", groups: ["owners"] } })).location, "/");
+    const after = (await users.listUsers({ fresh: true })).find((u) => u.id === made.id)!;
+    assert.equal(after.oidcSub, "sub-linkme", "the person is remembered");
+    assert.equal(after.role, "manager", "the role is never changed");
+    assert.equal(after.sessionVersion, before.sessionVersion, "nobody is signed out");
+    assert.equal(rest(after as never), rest(before as never), "only the link was written");
+    const me = await signedIn(a);
+    assert.equal(me.body.username, "linkme");
+    assert.equal(me.body.oidcSub, undefined, "the link is not sent to the browser");
+    const rows = await auditRows("auth.login");
+    assert.equal(rows.filter((e) => e.target === `user:${made.id}` && /now belongs to this sign-in/.test(e.detail)).length, 1, "written to the activity log once");
+    // Later sign-ins go by the person: a new email at the sign-in service still finds the account, and the first session still works.
+    const b: Jar = new Map();
+    assert.equal((await sso(b, "linkme.moved@example.com", { claims: { sub: "sub-linkme" } })).location, "/");
+    assert.equal((await signedIn(b)).body.username, "linkme");
+    assert.equal((await signedIn(a)).status, 200);
+    const again = (await users.listUsers({ fresh: true })).find((u) => u.id === made.id)!;
+    assert.equal(again.oidcSub, "sub-linkme");
+    assert.equal((await auditRows("auth.login")).filter((e) => e.target === `user:${made.id}` && /now belongs to this sign-in/.test(e.detail)).length, 1);
+  });
+});
+
+test("an account linked to one person refuses a different person who holds its email, with auto-create on or off; nobody is added or changed", async () => {
+  for (const value of ["true", null]) {
+    await withAutoCreate(async () => {
+      // "boss" was linked by an earlier sign-in; "Heiji_L" was added by one. Both emails are still on the accounts.
+      const owner = (await users.listUsers({ fresh: true })).find((u) => u.username === "boss")!;
+      assert.ok(owner.oidcSub, "the owner is linked");
+      const before = await snapshot();
+      const failed = (await auditRows("auth.login-failed")).filter((e) => /linked to another sign-in/.test(e.detail)).length;
+      for (const [email, claims] of [
+        ["owner@example.com", { sub: "sub-impostor", groups: ["owners"] }],
+        ["Owner@Example.com", { sub: owner.oidcSub + "x" }],
+        ["heiji@example.com", { sub: "sub-impostor-2", preferred_username: "Heiji_L", groups: ["owners"] }],
+      ] as [string, Record<string, unknown>][]) {
+        const jar: Jar = new Map();
+        const r = await sso(jar, email, { claims });
+        assert.equal(r.location, "/?sso=unknown", `${email} ${String(value)}`);
+        assert.ok(!r.setCookie.some((c) => c.startsWith("payroll_session=")), "no session");
+        assert.equal((await signedIn(jar)).status, 401, email);
+      }
+      assert.equal(await snapshot(), before, "no account was added, re-linked or changed");
+      const rows = (await auditRows("auth.login-failed")).filter((e) => /single sign-on: account is linked to another sign-in/.test(e.detail));
+      assert.equal(rows.length, failed + 3, "each refusal is in the activity log");
+      // The real person still gets in.
+      const o: Jar = new Map();
+      assert.equal((await sso(o, "owner@example.com", { claims: { sub: owner.oidcSub } })).location, "/");
+      assert.equal((await signedIn(o)).body.username, "boss");
+    }, value);
+  }
+});
+
+test("a sign-in that still needs Payroll's two-factor code does not link the account; the first sign-in that completes does", async () => {
+  await withAutoCreate(async () => {
+    const made = await users.createUser(null, { username: "pending2fa", password: "pending password 1", role: "viewer", notificationEmail: "pending2fa@example.com" });
+    const { secret } = await twofactor.beginEnrollment(made.id);
+    await twofactor.confirmEnrollment(made.id, twofactor.totp(secret));
+    const link = async () => (await users.listUsers({ fresh: true })).find((u) => u.id === made.id)!.oidcSub;
+    // Someone else who holds the email at the sign-in service gets as far as the code, and no further: the account is not theirs.
+    const x: Jar = new Map();
+    assert.equal((await sso(x, "pending2fa@example.com", { claims: { sub: "sub-not-pending" } })).location, "/?sso=2fa");
+    assert.equal((await signedIn(x)).status, 401);
+    assert.equal(await link(), undefined, "not linked before the code");
+    process.env.OIDC_TRUSTED_MFA = "true";
+    try {
+      const jar: Jar = new Map();
+      assert.equal((await sso(jar, "pending2fa@example.com", { claims: { sub: "sub-pending" } })).location, "/");
+      assert.equal(await link(), "sub-pending");
+      const y: Jar = new Map();
+      assert.equal((await sso(y, "pending2fa@example.com", { claims: { sub: "sub-not-pending" } })).location, "/?sso=unknown");
+    } finally { delete process.env.OIDC_TRUSTED_MFA; }
+    const z: Jar = new Map();
+    assert.equal((await sso(z, "pending2fa@example.com", { claims: { sub: "sub-not-pending" } })).location, "/?sso=unknown", "refused before the code is even asked for");
   });
 });

@@ -22,6 +22,9 @@
 //      default "owners") get Administrator. The account remembers the person
 //      (the token's "sub"), so later sign-ins find it even if their email
 //      changes. A sign-in never changes the role of an account that exists.
+//   5. An account made by hand is linked the same way the first time its person
+//      signs in by email. Once an account is linked, only that person gets in:
+//      another identity that holds the same email is refused.
 //
 // Uses only Node's fetch and crypto. The client secret, codes and tokens are
 // never logged.
@@ -34,7 +37,7 @@ import { fetchWithTimeout } from "./http";
 import { safeEqual } from "./passwords";
 import * as settings from "./settings";
 import { loginStep } from "./twofactor";
-import { type UserRecord, ROLE_LABELS, createUserFromSignIn, findActiveUserByEmail, findUsersByOidcSub, markSignedIn } from "./users";
+import { type UserRecord, ROLE_LABELS, createUserFromSignIn, findActiveUserByEmail, findUsersByOidcSub, linkUserToSignIn, markSignedIn } from "./users";
 
 export { SSO_MESSAGES };
 
@@ -45,6 +48,7 @@ export const OIDC_PENDING_PATH = "/api/auth/oidc/pending";
 export const OIDC_PUBLIC = ["/auth/oidc/start", "/auth/oidc/callback", "/auth/oidc/pending"];
 
 const STATE_COOKIE = "payroll_oidc";
+const LINKED_ELSEWHERE = "account is linked to another sign-in";
 const STEP_COOKIE = "payroll_oidc_step";
 const COOKIE_PATH = "/api/auth/oidc";
 const STATE_MS = 10 * 60_000;
@@ -369,7 +373,11 @@ export function registerOidcRoutes(app: Express) {
       account = linked[0];
     } else {
       const found = await findActiveUserByEmail(email);
-      if (found.user) account = found.user;
+      if (found.user) {
+        // An account that already belongs to someone at the sign-in service is theirs alone: holding its email is not enough.
+        if (found.user.oidcSub && found.user.oidcSub !== claims.sub) return refuse("unknown", LINKED_ELSEWHERE);
+        account = found.user;
+      }
       else if (found.reason === "ambiguous") return refuse("unknown", "more than one account has this email");
       else if (!oidcAutoCreate()) return refuse("unknown", "no active account with this email");
       else {
@@ -397,8 +405,22 @@ export function registerOidcRoutes(app: Express) {
       res.cookie(STEP_COOKIE, Buffer.from(JSON.stringify(step)).toString("base64url"), { ...cookieOpts(req), maxAge: STATE_MS });
       return back(res, "2fa");
     }
+    // First sign-in by email for an account made by hand: from now on it goes by this person (the token's
+    // "sub"), not by the email. Only once the sign-in is complete, and nothing else about the account changes.
+    let linkedNow = false;
+    if (!account.oidcSub) {
+      const link = await linkUserToSignIn(account.id, claims.sub).catch((err) => {
+        console.error(`[sso] could not link the account to this sign-in: ${(err as Error).message}`);
+        return "skipped" as const; // database down: still let them in, the link is made next time
+      });
+      if (link === "other") return refuse("unknown", LINKED_ELSEWHERE);
+      linkedNow = link === "linked";
+    }
     setSessionCookie(req, res, user, { days: await sessionDays(), remember: true });
-    audit({ ...actorOf(req, res, user), action: "auth.login", target: `user:${user.id}`, detail: user.twoFactor?.enabled ? "single sign-on, two-factor (remembered device)" : "single sign-on" });
+    audit({
+      ...actorOf(req, res, user), action: "auth.login", target: `user:${user.id}`,
+      detail: (user.twoFactor?.enabled ? "single sign-on, two-factor (remembered device)" : "single sign-on") + (linkedNow ? "; the account now belongs to this sign-in" : ""),
+    });
     back(res, "ok");
   }));
 
