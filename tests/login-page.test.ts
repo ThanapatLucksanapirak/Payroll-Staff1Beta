@@ -42,3 +42,11 @@ test("every way back from single sign-on gets a message, also a code this page d
   assert.equal(ssoMessage(undefined), "");
   assert.equal(ssoMessage("2fa"), "");
 });
+
+test("the sign-in page's viewport tag does not forbid zooming", () => {
+  const html = fs.readFileSync(path.join(import.meta.dirname, "..", "client", "index.html"), "utf8");
+  const viewport = html.match(/<meta name="viewport" content="([^"]*)"/)?.[1] ?? "";
+  assert.match(viewport, /width=device-width/);
+  assert.match(viewport, /initial-scale=1/);
+  assert.doesNotMatch(viewport, /maximum-scale|user-scalable/);
+});

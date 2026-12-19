@@ -16,6 +16,7 @@ few short bullets written for the people who use the app, not for developers.
 - Under the passkey button the page now also says "Owners only for now. Managers: use your username and password." The sign-in service lets only owners into Payroll and stops everyone else on its own page, so this is said before the tap.
 - If a passkey sign-in comes back with a result the page doesn't know, it now says "That sign-in didn't work. Try again, or use your password." instead of nothing.
 - The "Show" button in the password field is bigger (44 by 44), so it is easier to hit on a phone.
+- The sign-in page no longer tells the browser that zooming is off. The time clock and the employee page are as before.
 - Keyboard users: the focused button, link or field now has a solid orange outline, easy to see in light and dark. The soft glow stays.
 - Owners: Settings → Users → Access keys makes a key that lets your dashboard add, change and switch off users here. The key is shown once, works only on your private network (Tailscale), can't change an owner, and can be replaced or removed at any time. Everything it does is in Settings → Activity as "Mission Control on behalf of" the person who did it.
 
