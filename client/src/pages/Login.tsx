@@ -7,7 +7,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { api, errorMessage, session } from "@/lib/api";
 import { BrandPanel } from "@/components/BrandPanel";
 import { TwoFactorStep } from "@/components/TwoFactorLogin";
-import { SSO_NEEDS_TAILSCALE, SSO_OWNERS_ONLY, SSO_TRY_AGAIN, giveUpIfStuck, ssoMessage } from "@shared/sso";
+import { SSO_NEEDS_TAILSCALE, SSO_NOT_ANSWERING_PASSKEY_ONLY, SSO_OWNERS_ONLY, SSO_PASSKEY_ONLY, SSO_TRY_AGAIN, giveUpIfStuck, ssoMessage } from "@shared/sso";
 
 /** The passkey mark every Shijiri sign-in page uses (a person with a key): the same drawing as Mission Control's. */
 function PasskeyIcon({ className }: { className?: string }) {
@@ -32,7 +32,9 @@ function takeSsoOutcome(): string {
   } catch { return ""; }
 }
 
-export function LoginPage({ appName, setupRequired, sso = false, dbError, onDone }: { appName: string; setupRequired: boolean; /** Show "Sign in with passkey" (single sign-on is set up on the server). */ sso?: boolean; dbError?: string | null; onDone: () => void }) {
+export function LoginPage({ appName, setupRequired, sso = false, passwordLogin = true, dbError, onDone }: { appName: string; setupRequired: boolean; /** Show "Sign in with passkey" (single sign-on is set up on the server). */ sso?: boolean; /** False when the server has username + password switched off: only the passkey button shows. */ passwordLogin?: boolean; dbError?: string | null; onDone: () => void }) {
+  // Passkey only: no username or password field at all. First-run setup (no accounts yet) keeps its form.
+  const passkeyOnly = sso && !passwordLogin && !setupRequired;
   const [username, setUsername] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [password, setPassword] = useState("");
@@ -72,11 +74,11 @@ export function LoginPage({ appName, setupRequired, sso = false, dbError, onDone
   useEffect(() => {
     const outcome = takeSsoOutcome();
     if (!outcome) return;
-    if (outcome !== "2fa") { setSsoError(ssoMessage(outcome)); return; }
+    if (outcome !== "2fa") { setSsoError(ssoMessage(outcome, { passwordLogin: !passkeyOnly })); return; }
     let gone = false;
     api<{ twoFactor: "verify" | "setup"; ticket: string; method?: "app" | "email"; sentTo?: string; emailError?: string }>("POST", "/api/auth/oidc/pending")
       .then((r) => { if (!gone) setSecond({ kind: r.twoFactor, ticket: r.ticket, method: r.method, sentTo: r.sentTo, emailError: r.emailError }); })
-      .catch(() => { if (!gone) setSsoError(ssoMessage("failed")); });
+      .catch(() => { if (!gone) setSsoError(ssoMessage("failed", { passwordLogin: !passkeyOnly })); });
     return () => { gone = true; };
   }, []);
 
@@ -125,7 +127,9 @@ export function LoginPage({ appName, setupRequired, sso = false, dbError, onDone
           <p className="mb-6 mt-2.5 text-[15px] leading-[22px] text-muted-foreground min-[861px]:mb-8">{lede}</p>
           {ssoError && !second && <p className="mb-[18px] rounded-[10px] bg-danger-soft px-3.5 py-2.5 text-[13px] font-medium leading-[18px] text-danger" role="alert" data-testid="text-sso-error">{ssoError}</p>}
           {second ? (
-            <TwoFactorStep {...second} appName={appName} onBack={(msg) => { setSecond(null); setError(msg ?? ""); }} onDone={() => { session.set(); onDone(); }} />
+            <TwoFactorStep {...second} appName={appName} onBack={(msg) => { setSecond(null); if (passkeyOnly) setSsoError(msg ? ssoMessage("failed", { passwordLogin: false }) : ""); else setError(msg ?? ""); }} onDone={() => { session.set(); onDone(); }} />
+          ) : passkeyOnly ? (
+            dbError ? <p className="mb-[18px] rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning" role="alert">Database issue: {dbError}</p> : null
           ) : (
           <form onSubmit={submit} className="space-y-[18px]" data-testid="form-login">
             {dbError && <p className="rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning" role="alert">Database issue: {dbError}</p>}
@@ -180,7 +184,7 @@ export function LoginPage({ appName, setupRequired, sso = false, dbError, onDone
           )}
           {!second && !setupRequired && sso && (
             <>
-              <div className="mb-4 mt-6 flex items-center gap-3 text-[12.5px] text-muted-foreground before:h-px before:flex-1 before:bg-border after:h-px after:flex-1 after:bg-border">or</div>
+              {!passkeyOnly && <div className="mb-4 mt-6 flex items-center gap-3 text-[12.5px] text-muted-foreground before:h-px before:flex-1 before:bg-border after:h-px after:flex-1 after:bg-border">or</div>}
               {/* A plain link: the server sends the browser on to the sign-in service. */}
               <a
                 href="/api/auth/oidc/start"
@@ -193,9 +197,11 @@ export function LoginPage({ appName, setupRequired, sso = false, dbError, onDone
               </a>
               {ssoStuck ? (
                 <>
-                  <p className="mt-[9px] rounded-[10px] bg-danger-soft px-3.5 py-2.5 text-[13px] font-medium leading-[18px] text-danger" role="alert" data-testid="text-sso-unreachable">{SSO_NEEDS_TAILSCALE}</p>
+                  <p className="mt-[9px] rounded-[10px] bg-danger-soft px-3.5 py-2.5 text-[13px] font-medium leading-[18px] text-danger" role="alert" data-testid="text-sso-unreachable">{passkeyOnly ? SSO_NOT_ANSWERING_PASSKEY_ONLY : SSO_NEEDS_TAILSCALE}</p>
                   <p className="mt-[7px] text-[12.5px] leading-[18px] text-muted-foreground">{SSO_TRY_AGAIN}</p>
                 </>
+              ) : passkeyOnly ? (
+                <p className="mt-[7px] text-[12.5px] leading-[18px] text-muted-foreground" data-testid="text-sso-passkey-only">{SSO_PASSKEY_ONLY}</p>
               ) : (
                 <>
                   <p className="mt-[7px] text-[12.5px] leading-[18px] text-muted-foreground">Your Shijiri sign-in. Uses Face ID, Touch ID or your phone.</p>

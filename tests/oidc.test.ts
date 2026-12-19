@@ -21,6 +21,8 @@ delete process.env.OIDC_ISSUER;
 delete process.env.OIDC_CLIENT_ID;
 delete process.env.OIDC_CLIENT_SECRET;
 delete process.env.OIDC_REDIRECT_URI;
+delete process.env.PAYROLL_PASSWORD_LOGIN;
+delete process.env.OIDC_TRUSTED_MFA;
 
 const CLIENT_ID = "payroll-client";
 const CLIENT_SECRET = "s3cr3t-value-never-shown";
@@ -460,4 +462,194 @@ test("an issuer that isn't https (or this machine) is refused, so the secret nev
   } finally {
     configure();
   }
+});
+
+// ── PAYROLL_PASSWORD_LOGIN=off: the passkey is the only way into the admin app ──
+const OFF_LINE = /Password sign-in is turned off/;
+
+test("PAYROLL_PASSWORD_LOGIN is on unless set: the status says so and passwords work", async () => {
+  configure();
+  for (const v of [undefined, "", "on", "true", "anything-else"]) {
+    if (v === undefined) delete process.env.PAYROLL_PASSWORD_LOGIN; else process.env.PAYROLL_PASSWORD_LOGIN = v;
+    try {
+      const jar: Jar = new Map();
+      const st = await go(jar, "GET", "/api/auth/status");
+      assert.equal(st.body.passwordLogin, true, String(v));
+      assert.equal(st.body.sso, true);
+      assert.equal((await go(jar, "POST", "/api/auth/login", { username: "mgr", password: "manager password" })).status, 200, String(v));
+      assert.equal((await signedIn(jar)).body.username, "mgr");
+    } finally {
+      delete process.env.PAYROLL_PASSWORD_LOGIN;
+    }
+  }
+});
+
+test("PAYROLL_PASSWORD_LOGIN=off: a correct username and password is refused with 403, nothing is counted, the passkey still works", async () => {
+  configure();
+  process.env.PAYROLL_PASSWORD_LOGIN = "off";
+  try {
+    const st = await go(new Map(), "GET", "/api/auth/status");
+    assert.equal(st.body.passwordLogin, false);
+    assert.equal(st.body.sso, true);
+
+    const failedBefore = (await auditRows("auth.login-failed")).length;
+    const jar: Jar = new Map();
+    const right = await go(jar, "POST", "/api/auth/login", { username: "mgr", password: "manager password" });
+    assert.equal(right.status, 403, right.text);
+    assert.match(right.body.error, OFF_LINE);
+    assert.match(right.body.error, /Sign in with passkey/);
+    assert.equal(right.body.passwordLogin, false);
+    assert.ok(!right.setCookie.some((c) => c.startsWith("payroll_session=")), "no session");
+    assert.equal(right.body.ticket, undefined, "no two-factor ticket either");
+    assert.equal((await signedIn(jar)).status, 401);
+    // The same answer whatever is sent (a wrong password, a name nobody has, nothing at all): it says nothing about accounts.
+    for (const body of [{ username: "mgr", password: "wrong" }, { username: "nobody-here", password: "x" }, {}, { username: "boss" }]) {
+      const r = await go(new Map(), "POST", "/api/auth/login", body);
+      assert.equal(r.status, 403, JSON.stringify(body));
+      assert.equal(r.body.error, right.body.error);
+    }
+    // Many tries lock nobody out: nothing was checked, so nothing was counted.
+    for (let i = 0; i < 30; i++) assert.equal((await go(new Map(), "POST", "/api/auth/login", { username: "mgr", password: "wrong " + i })).status, 403);
+    assert.equal((await auditRows("auth.login-failed")).length, failedBefore, "refusals are not recorded as wrong passwords");
+
+    // The passkey signs the same person in.
+    const ok: Jar = new Map();
+    assert.equal((await sso(ok, "mgr@example.com")).location, "/");
+    assert.equal((await signedIn(ok)).body.username, "mgr");
+  } finally {
+    delete process.env.PAYROLL_PASSWORD_LOGIN;
+  }
+  // Switched back on (root removed the line and restarted): the password works again and was never locked.
+  const again: Jar = new Map();
+  assert.equal((await go(again, "POST", "/api/auth/login", { username: "mgr", password: "manager password" })).status, 200);
+});
+
+test("PAYROLL_PASSWORD_LOGIN=off: other spellings of off work, and a session from before keeps working", async () => {
+  configure();
+  const jar: Jar = new Map();
+  assert.equal((await go(jar, "POST", "/api/auth/login", { username: "mgr", password: "manager password" })).status, 200);
+  try {
+    for (const v of ["off", "OFF", " Off ", "false", "0", "no"]) {
+      process.env.PAYROLL_PASSWORD_LOGIN = v;
+      assert.equal((await go(new Map(), "GET", "/api/auth/status")).body.passwordLogin, false, v);
+      assert.equal((await go(new Map(), "POST", "/api/auth/login", { username: "mgr", password: "manager password" })).status, 403, v);
+    }
+    const me = await signedIn(jar);
+    assert.equal(me.status, 200, "signed in before the switch: still signed in");
+    assert.equal(me.body.username, "mgr");
+    const st = await go(jar, "GET", "/api/auth/status");
+    assert.equal(st.body.authenticated, true);
+    assert.equal((await go(jar, "POST", "/api/auth/logout")).status, 200, "signing out still works");
+    assert.equal((await signedIn(jar)).status, 401);
+  } finally {
+    delete process.env.PAYROLL_PASSWORD_LOGIN;
+  }
+});
+
+test("PAYROLL_PASSWORD_LOGIN=off does nothing without single sign-on, so nobody is locked out by half a setup", async () => {
+  delete process.env.OIDC_CLIENT_SECRET;
+  oidc.resetOidcForTests();
+  process.env.PAYROLL_PASSWORD_LOGIN = "off";
+  try {
+    const jar: Jar = new Map();
+    const st = await go(jar, "GET", "/api/auth/status");
+    assert.equal(st.body.sso, false);
+    assert.equal(st.body.passwordLogin, true);
+    assert.equal((await go(jar, "POST", "/api/auth/login", { username: "mgr", password: "manager password" })).status, 200);
+  } finally {
+    delete process.env.PAYROLL_PASSWORD_LOGIN;
+    configure();
+  }
+});
+
+test("PAYROLL_PASSWORD_LOGIN=off: a two-factor ticket that came from a password is refused at every step; one from the passkey works", async () => {
+  configure();
+  const coder = (await users.findUserByName("coder"))!; // has an authenticator app from the test above
+  assert.ok(coder.twoFactor?.enabled);
+  // While passwords are still on: the first step gives a ticket.
+  const jar: Jar = new Map();
+  const first = await go(jar, "POST", "/api/auth/login", { username: "coder", password: "coder password" });
+  assert.equal(first.status, 200, first.text);
+  assert.equal(first.body.twoFactor, "verify");
+  const setupTicket = twofactor.issueTicket((await users.findUserByName("ana@example.com"))!, "setup", true);
+  process.env.PAYROLL_PASSWORD_LOGIN = "off";
+  try {
+    for (const [p, body] of [
+      ["/api/auth/2fa/login/verify", { ticket: first.body.ticket, code: "000000" }],
+      ["/api/auth/2fa/login/resend", { ticket: first.body.ticket }],
+      ["/api/auth/2fa/login/setup", { ticket: setupTicket }],
+      ["/api/auth/2fa/login/enable", { ticket: setupTicket, code: "000000" }],
+    ] as const) {
+      const r = await go(jar, "POST", p, body);
+      assert.equal(r.status, 403, `${p}: ${r.text}`);
+      assert.match(r.body.error, OFF_LINE, p);
+    }
+    assert.equal((await signedIn(jar)).status, 401);
+    // A made-up ticket is still just "expired", as before.
+    assert.equal((await go(jar, "POST", "/api/auth/2fa/login/verify", { ticket: "nonsense", code: "000000" })).status, 401);
+
+    // After the passkey, the code step still works (OIDC_TRUSTED_MFA is not set here).
+    const s: Jar = new Map();
+    assert.equal((await sso(s, "coder@example.com")).location, "/?sso=2fa");
+    const pending = await go(s, "POST", "/api/auth/oidc/pending");
+    assert.equal(pending.status, 200, pending.text);
+    assert.equal((await go(s, "POST", "/api/auth/2fa/login/verify", { ticket: pending.body.ticket, code: "000000" })).status, 401, "a wrong code is a wrong code, not a refusal");
+  } finally {
+    delete process.env.PAYROLL_PASSWORD_LOGIN;
+  }
+});
+
+test("PAYROLL_PASSWORD_LOGIN=off: the time clock and the employee page answer exactly as before", async () => {
+  configure();
+  const raw = (p: string, method = "GET", host = "clock.example.com", body?: unknown) => new Promise<{ status: number; body: string }>((resolve, reject) => {
+    const data = body === undefined ? undefined : JSON.stringify(body);
+    const q = http.request({ host: "127.0.0.1", port, path: p, method, headers: { Host: host, "X-Requested-With": "payroll", ...(data ? { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(data) } : {}) } }, (res) => {
+      let text = "";
+      res.setEncoding("utf8");
+      res.on("data", (c) => (text += c));
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, body: text }));
+    });
+    q.on("error", reject);
+    q.end(data);
+  });
+  // The same requests with the switch unset and set: every answer must be the same.
+  const ask = async () => {
+    const out: Record<string, string> = {};
+    process.env.KIOSK_HOST = "clock.example.com";
+    try {
+      for (const [p, m, body] of [
+        ["/api/health", "GET", undefined],
+        ["/api/kiosk/state", "GET", undefined],
+        ["/api/kiosk/identify", "POST", { pin: "0000" }],
+        ["/api/kiosk/punch", "POST", { ticket: "x", action: "in" }],
+        ["/api/kiosk/pair", "POST", { code: "000000" }],
+        ["/api/auth/login", "POST", { username: "mgr", password: "manager password" }],
+      ] as const) {
+        const r = await raw(p, m, "clock.example.com", body);
+        out[`kiosk ${m} ${p}`] = `${r.status} ${r.body.replace(/"(time|now|at|ts)":\s*("[^"]*"|\d+)/g, "")}`;
+      }
+    } finally {
+      delete process.env.KIOSK_HOST;
+    }
+    const sites = await go(new Map(), "GET", "/api/portal/sites");
+    out["portal sites"] = `${sites.status} ${sites.text}`;
+    const me = await go(new Map(), "GET", "/api/portal/me");
+    out["portal me"] = `${me.status} ${me.text}`;
+    return out;
+  };
+  const before = await ask();
+  process.env.PAYROLL_PASSWORD_LOGIN = "off";
+  let after: Record<string, string>;
+  let portalLogin: Awaited<ReturnType<typeof go>>;
+  try {
+    after = await ask();
+    portalLogin = await go(new Map(), "POST", "/api/portal/login", { siteId: "main", name: "Nobody", pin: "0000" });
+  } finally {
+    delete process.env.PAYROLL_PASSWORD_LOGIN;
+  }
+  assert.deepEqual(after, before);
+  assert.match(before["kiosk GET /api/health"], /^200 /);
+  assert.doesNotMatch(JSON.stringify(after), OFF_LINE, "the time clock and the employee page never see the refusal");
+  assert.ok([400, 401, 403, 404, 429].includes(portalLogin.status), `the employee sign-in still answers by itself (${portalLogin.status})`);
+  assert.doesNotMatch(portalLogin.text, OFF_LINE);
 });

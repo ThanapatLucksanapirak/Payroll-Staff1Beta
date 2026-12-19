@@ -33,6 +33,7 @@ payroll.env keys: NODE_ENV=production, HOST=127.0.0.1 (0.0.0.0 if LAN access cho
 TRUST_PROXY=loopback, KIOSK_HOST=, APP_HOST=, REPO_URL=, BRANCH=main, AUTO_UPDATE=1, SETUP_CODE=(only during install),
 ANDROID_CERT_SHA256=, ANDROID_APP_PACKAGE= (optional; `payroll android`),
 OIDC_ISSUER=, OIDC_CLIENT_ID=, OIDC_CLIENT_SECRET=, OIDC_REDIRECT_URI= (optional; single sign-on, off unless the first three are set), OIDC_TRUSTED_MFA= (optional; `true` = the sign-in service is passkey-only, so Payroll's own two-factor code is not asked after it),
+PAYROLL_PASSWORD_LOGIN= (optional; `off` = with single sign-on set up, the admin app refuses username + password and the sign-in page shows only the passkey button; kiosk and /me are not affected; to get back in without the sign-in service, root removes the line and restarts),
 ADMIN_API_ALLOW= (optional; who may call /api/admin/v1, default the Tailscale ranges). See docs/features/sso.md.
 
 App interfaces:

@@ -21,7 +21,8 @@ when you come back you are signed in here.
   The owner can switch this off on the server with `OIDC_TRUSTED_MFA=true`,
   for a sign-in service that only signs people in with a passkey (the passkey
   is the second step). A password sign-in still asks for the code.
-- **Passwords keep working.** If the sign-in service is down, the page says so
+- **Passwords keep working**, unless the owner switches them off (see
+  "Passkey only" below). If the sign-in service is down, the page says so
   and you use your password.
 - **If the sign-in service doesn't answer,** the page waits about 6 seconds,
   then says "Passkey sign-in isn't answering right now. Try again, or use your
@@ -47,6 +48,40 @@ OIDC_TRUSTED_MFA=true
 ```
 
 Remove the three lines (and restart) to turn it off; the button goes away.
+
+### Passkey only: switching username and password off
+
+Once everyone who needs the admin app can sign in with a passkey, add one more
+line to `/etc/payroll/payroll.env` and run `sudo payroll restart`:
+
+```
+PAYROLL_PASSWORD_LOGIN=off
+```
+
+- The sign-in page then shows only **Sign in with passkey**, with the line
+  "Sign in with your Shijiri passkey. Ask the owner if you need access."
+  There is no username or password field.
+- The server refuses a username and password with "Password sign-in is turned
+  off." (403), before checking anything, so no account can be guessed or
+  locked from the sign-in page. A two-factor step that started from a password
+  is refused the same way.
+- People who are already signed in stay signed in.
+- **The time clock and the employee page are not affected**: the kiosk still
+  uses its PIN, and My shifts & pay (`/me`) still uses name and PIN.
+- The switch does nothing unless single sign-on is set up (the three `OIDC_`
+  lines), so a half-finished setup can't lock everyone out. First-run setup,
+  on a server with no accounts yet, keeps its form.
+- Inside the app, a few sensitive actions still ask a signed-in owner for
+  their Payroll password again (seeing employee PINs, making an access key,
+  changing a notification email or two-factor settings). That is unchanged.
+- Default is on: without the line, or with any other value, nothing changes.
+
+**If the sign-in service is down and you must get in:** there is deliberately
+no way around this over the network. On the server, as root, remove the
+`PAYROLL_PASSWORD_LOGIN=off` line from `/etc/payroll/payroll.env`, run
+`sudo payroll restart`, and sign in with your username and password
+(`sudo payroll admin reset-password` if you have forgotten it). Put the line
+back and restart when the sign-in service works again.
 
 Good to know:
 

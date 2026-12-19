@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { SSO_MESSAGES, SSO_OWNERS_ONLY, ssoMessage } from "../shared/sso";
+import { SSO_MESSAGES, SSO_NOT_ANSWERING_PASSKEY_ONLY, SSO_OWNERS_ONLY, SSO_PASSKEY_ONLY, ssoMessage } from "../shared/sso";
 
 const page = fs.readFileSync(path.join(import.meta.dirname, "..", "client", "src", "pages", "Login.tsx"), "utf8");
 
@@ -115,4 +115,69 @@ test("the sign-in page does not show a server command to everyone", () => {
   // The command for a sole owner stays in the server guide.
   const guide = fs.readFileSync(path.join(import.meta.dirname, "..", "deploy", "README.md"), "utf8");
   assert.ok(guide.includes("sudo payroll admin reset-password"));
+});
+
+// ── Password sign-in switched off on the server (PAYROLL_PASSWORD_LOGIN=off) ──
+// The page is drawn for real here (no browser needed), so "no password field" is what a person gets, not what the source says.
+async function draw(props: { sso?: boolean; passwordLogin?: boolean; setupRequired?: boolean }) {
+  const React = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  // The test runner compiles JSX the old way (React.createElement); the app's own build doesn't need this.
+  (globalThis as { React?: unknown }).React ??= React;
+  const { LoginPage } = await import("../client/src/pages/Login");
+  return renderToStaticMarkup(React.createElement(LoginPage, { appName: "Shijiri Payroll", setupRequired: props.setupRequired ?? false, sso: props.sso, passwordLogin: props.passwordLogin, onDone: () => {} }));
+}
+
+test("password sign-in off: the page shows only 'Sign in with passkey', with no username or password field", async () => {
+  const html = await draw({ sso: true, passwordLogin: false });
+  assert.equal(SSO_PASSKEY_ONLY, "Sign in with your Shijiri passkey. Ask the owner if you need access.");
+  assert.ok(html.includes("Sign in with passkey"));
+  assert.ok(html.includes('href="/api/auth/oidc/start"'));
+  assert.ok(html.includes(SSO_PASSKEY_ONLY));
+  assert.doesNotMatch(html, /<input/i, "no field of any kind");
+  assert.doesNotMatch(html, /<form/i);
+  assert.doesNotMatch(html, /type="password"|input-password|input-username|button-login|checkbox-remember|button-show-password/);
+  assert.doesNotMatch(html, /password/i, "the word is not on the page at all");
+  assert.doesNotMatch(html, /Username|Keep me signed in|Forgot it/);
+  assert.ok(!html.includes(SSO_OWNERS_ONLY), "the 'Managers: use your username and password' line is gone");
+  assert.doesNotMatch(html, /Owners only/);
+  assert.doesNotMatch(html, />or</, "no 'or' divider with nothing above it");
+  // The staff links stay.
+  assert.ok(html.includes('href="/kiosk"') && html.includes('href="/me"'));
+});
+
+test("password sign-in on (the default): the page is as before, fields and all", async () => {
+  for (const props of [{ sso: true }, { sso: true, passwordLogin: true }]) {
+    const html = await draw(props);
+    assert.match(html, /data-testid="input-username"/);
+    assert.match(html, /type="password"/);
+    assert.match(html, /data-testid="button-login"/);
+    assert.ok(html.includes("Sign in with passkey"));
+    assert.ok(html.includes("Owners only for now. Managers: use your username and password."));
+    assert.ok(!html.includes(SSO_PASSKEY_ONLY));
+  }
+  // No single sign-on: only username and password, whatever the flag says (the server never sends false then).
+  const plain = await draw({ sso: false, passwordLogin: false });
+  assert.match(plain, /type="password"/);
+  assert.ok(!plain.includes("Sign in with passkey"));
+});
+
+test("password sign-in off: first-run setup keeps its form (there is no account for a passkey to match yet)", async () => {
+  const html = await draw({ sso: true, passwordLogin: false, setupRequired: true });
+  assert.match(html, /data-testid="input-setup-code"/);
+  assert.match(html, /type="password"/);
+});
+
+test("password sign-in off: no message coming back from single sign-on points at a password", () => {
+  for (const code of [...Object.keys(SSO_MESSAGES), "denied", "something-new"]) {
+    const line = ssoMessage(code, { passwordLogin: false });
+    assert.ok(line.length > 10, code);
+    assert.doesNotMatch(line, /password/i, code);
+  }
+  assert.doesNotMatch(SSO_NOT_ANSWERING_PASSKEY_ONLY, /password/i);
+  assert.equal(ssoMessage("2fa", { passwordLogin: false }), "");
+  // With passwords on the lines are unchanged.
+  assert.equal(ssoMessage("failed"), SSO_MESSAGES.failed);
+  assert.equal(ssoMessage("failed", { passwordLogin: true }), SSO_MESSAGES.failed);
+  assert.equal(ssoMessage("unknown", { passwordLogin: false }), SSO_MESSAGES.unknown);
 });

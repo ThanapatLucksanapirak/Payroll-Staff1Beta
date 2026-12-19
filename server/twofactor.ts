@@ -24,6 +24,7 @@ import { loginThrottle, passwordKey, twoFactorKey, recordLogin, setSessionCookie
 import { safeEqual, verifyHash } from "./passwords";
 import { type TwoFactorState, type UserRecord, UserError, getUser, isAdmin, mutateUser, toPublic } from "./users";
 import { brandName, brandedHtml, emailReady, getEmailConfig, sendEmail } from "./email";
+import { PASSWORD_LOGIN_OFF, passwordLoginEnabled } from "./oidc";
 
 // ── TOTP (RFC 6238 / RFC 4226) ───────────────────────────────────────────────
 export const STEP_SECONDS = 30;
@@ -333,14 +334,20 @@ setInterval(() => { const now = Date.now(); for (const [k, v] of ticketTries) if
 
 export type LoginStep = "verify" | "setup";
 
-export function issueTicket(user: Pick<UserRecord, "id" | "sessionVersion">, step: LoginStep, remember: boolean): string {
-  return makeToken(TICKET_TAG, { u: user.id, s: user.sessionVersion, k: step, r: remember, n: randomBytes(9).toString("base64url"), exp: Date.now() + TICKET_MS });
+/** How the first step was passed: a ticket from a password is worth nothing once password sign-in is switched off. */
+export type LoginVia = "password" | "sso";
+
+export function issueTicket(user: Pick<UserRecord, "id" | "sessionVersion">, step: LoginStep, remember: boolean, via: LoginVia = "password"): string {
+  return makeToken(TICKET_TAG, { u: user.id, s: user.sessionVersion, k: step, r: remember, v: via, n: randomBytes(9).toString("base64url"), exp: Date.now() + TICKET_MS });
 }
 
 /** The account a ticket belongs to, if it is still valid and has tries left. */
 async function ticketUser(token: unknown, step: LoginStep): Promise<{ user: UserRecord; remember: boolean; nonce: string } | null> {
   const t = readToken(TICKET_TAG, token);
   if (!t || t.k !== step || typeof t.u !== "string" || typeof t.n !== "string") return null;
+  // Password sign-in switched off: only a ticket that came from the passkey may finish (one from a
+  // password, issued before the switch, is refused).
+  if (t.v !== "sso" && !passwordLoginEnabled()) throw new UserError(PASSWORD_LOGIN_OFF, 403);
   const tries = ticketTries.get(t.n);
   if (tries && tries.n >= MAX_TICKET_TRIES) return null;
   const user = await getUser(t.u, { fresh: true });
@@ -381,17 +388,17 @@ function rememberDevice(req: Request, res: Response, user: UserRecord) {
  * Called after a correct password. Returns null when the session can be
  * issued now, or the second step the client must complete.
  */
-export async function loginStep(req: Request, user: UserRecord, remember: boolean): Promise<{ twoFactor: LoginStep; ticket: string; method?: "app" | "email"; sentTo?: string; emailError?: string } | null> {
+export async function loginStep(req: Request, user: UserRecord, remember: boolean, via: LoginVia = "password"): Promise<{ twoFactor: LoginStep; ticket: string; method?: "app" | "email"; sentTo?: string; emailError?: string } | null> {
   if (user.twoFactor?.enabled) {
     if (rememberedDevice(req, user)) return null;
-    const ticket = issueTicket(user, "verify", remember);
+    const ticket = issueTicket(user, "verify", remember, via);
     if (user.twoFactor.method === "email") {
       const sent = await sendEmailCode(user.id, "login").catch(() => ({ ok: false as const, error: "We couldn't send the email." }));
       return sent.ok ? { twoFactor: "verify", ticket, method: "email", sentTo: sent.sentTo } : { twoFactor: "verify", ticket, method: "email", emailError: sent.error };
     }
     return { twoFactor: "verify", ticket, method: "app" };
   }
-  if (await isRequiredFor(user)) return { twoFactor: "setup", ticket: issueTicket(user, "setup", remember) };
+  if (await isRequiredFor(user)) return { twoFactor: "setup", ticket: issueTicket(user, "setup", remember, via) };
   return null;
 }
 

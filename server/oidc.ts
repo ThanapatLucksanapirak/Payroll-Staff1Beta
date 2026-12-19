@@ -80,6 +80,18 @@ export const oidcTrustedMfa = () => (process.env.OIDC_TRUSTED_MFA ?? "").trim().
 /** True when the "Sign in with passkey" button should show. */
 export const oidcEnabled = () => oidcConfig() !== null;
 
+/**
+ * False when the owner has switched username + password sign-in off (PAYROLL_PASSWORD_LOGIN=off)
+ * AND single sign-on is set up: the passkey is then the only way into the admin app.
+ * Without single sign-on the switch does nothing, so a half-finished setup can't lock everyone out.
+ * There is no way around it over the network. To get back in without the sign-in service, root
+ * removes the line from the environment file and restarts the service.
+ * The time clock and the employee page have their own sign-in and are not touched by this.
+ */
+export const PASSWORD_LOGIN_OFF = "Password sign-in is turned off. Use \"Sign in with passkey\" with your Shijiri sign-in.";
+export const passwordLoginEnabled = () =>
+  !(["off", "false", "0", "no"].includes((process.env.PAYROLL_PASSWORD_LOGIN ?? "").trim().toLowerCase()) && oidcEnabled());
+
 /** Where the sign-in service sends people back. It must match the address registered there exactly. */
 function redirectUri(req: Request): string {
   const fixed = (process.env.OIDC_REDIRECT_URI ?? "").trim();
@@ -330,7 +342,7 @@ export function registerOidcRoutes(app: Express) {
     // Two-factor sign-in still applies (a code, or setting it up when it is required),
     // unless the owner says the sign-in service already is the second factor
     // (OIDC_TRUSTED_MFA=true: a passkey-only service; the passkey is device + face/fingerprint).
-    const step = oidcTrustedMfa() ? null : await loginStep(req, user, true);
+    const step = oidcTrustedMfa() ? null : await loginStep(req, user, true, "sso");
     if (step) {
       res.cookie(STEP_COOKIE, Buffer.from(JSON.stringify(step)).toString("base64url"), { ...cookieOpts(req), maxAge: STATE_MS });
       return back(res, "2fa");
