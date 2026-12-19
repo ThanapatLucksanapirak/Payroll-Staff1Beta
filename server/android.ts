@@ -9,6 +9,8 @@
 // With Play App Signing, list Google's app-signing key fingerprint (Play
 // Console → Test and release → App integrity), and optionally the upload key's
 // too so builds you install directly also open full screen.
+import fs from "node:fs";
+import path from "node:path";
 import type { Express } from "express";
 import { repoWebUrl } from "./about";
 
@@ -37,17 +39,38 @@ export function assetLinks(env: NodeJS.ProcessEnv = process.env) {
 
 // ── Direct APK download (no Play Store) ──────────────────────────────────────
 // The "Android app (Time Clock)" workflow, run by hand with the signing key,
-// publishes the signed APK to the GitHub release tagged APK_TAG. The kiosk shows
-// a download button when that file exists. KIOSK_APK_URL (https) overrides it,
-// e.g. for a private repository or another host.
+// publishes the signed APK to the GitHub release tagged APK_TAG and commits it to
+// the android-apk branch. The Linux installer's updater fetches that branch
+// with the server's own GitHub access (so it works when the repository is
+// private) into PAYROLL_ROOT/kiosk-app/, and this server hands it out itself.
+// Order: KIOSK_APK_URL (https) if set, else that local copy, else the public
+// release link. The kiosk shows a download button when the file exists.
 export const APK_TAG = "time-clock-apk";
 export const APK_FILE = "time-clock.apk";
+export const LOCAL_APK_PATH = `/api/kiosk/app/${APK_FILE}`;
+
+export function localApkFile(env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(env.PAYROLL_ROOT || "/opt/payroll", "kiosk-app", APK_FILE);
+}
+
+/** A regular, non-empty file that starts like a zip ("PK"), as every APK does. */
+function localApkReady(file: string): boolean {
+  let fd: number | undefined;
+  try {
+    const st = fs.statSync(file);
+    if (!st.isFile() || st.size < 4) return false;
+    fd = fs.openSync(file, "r");
+    const head = Buffer.alloc(2);
+    return fs.readSync(fd, head, 0, 2, 0) === 2 && head.toString("latin1") === "PK";
+  } catch { return false; } finally { if (fd !== undefined) fs.closeSync(fd); }
+}
 
 export function apkUrl(env: NodeJS.ProcessEnv = process.env): string | null {
   const own = (env.KIOSK_APK_URL ?? "").trim();
   if (own) {
     try { const u = new URL(own); return u.protocol === "https:" || (u.protocol === "http:" && /^(localhost|127\.0\.0\.1)$/.test(u.hostname)) ? u.href : null; } catch { return null; }
   }
+  if (localApkReady(localApkFile(env))) return LOCAL_APK_PATH;
   const repo = repoWebUrl(env.REPO_URL ?? "");
   return repo ? `${repo}/releases/download/${APK_TAG}/${APK_FILE}` : null;
 }
@@ -72,7 +95,18 @@ export function registerAndroidRoutes(app: Express) {
   app.get("/api/kiosk/app", async (_req, res) => {
     res.setHeader("Cache-Control", "no-store");
     const url = apkUrl();
-    res.json({ url: url && (await apkExists(url)) ? url : null });
+    res.json({ url: url && (url === LOCAL_APK_PATH || (await apkExists(url))) ? url : null });
+  });
+
+  // The copy fetched by the updater (see above). Public, like the link to it.
+  app.get(LOCAL_APK_PATH, (_req, res) => {
+    const file = localApkFile();
+    if (!localApkReady(file)) return res.status(404).json({ error: "The Android app has not been published yet." });
+    res.setHeader("Cache-Control", "no-cache");
+    res.type("application/vnd.android.package-archive");
+    res.sendFile(file, { headers: { "Content-Disposition": `attachment; filename="${APK_FILE}"`, "X-Content-Type-Options": "nosniff" } }, (err) => {
+      if (err && !res.headersSent) res.status(404).json({ error: "The Android app has not been published yet." });
+    });
   });
 
   // Read on every request so the fingerprint can be added without a rebuild.

@@ -467,6 +467,52 @@ test("Android APK download link: only when the file is published", async () => {
   }
 });
 
+test("Android APK: the copy the updater fetched is served by the server itself (private repository)", async () => {
+  const { apkUrl, LOCAL_APK_PATH } = await import("../server/android");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "payroll-root-"));
+  const prevRoot = process.env.PAYROLL_ROOT;
+  process.env.PAYROLL_ROOT = root;
+  try {
+    process.env.REPO_URL = "git@github.com:acme/payroll.git";
+    assert.equal(apkUrl(), "https://github.com/acme/payroll/releases/download/time-clock-apk/time-clock.apk", "no local copy: release link");
+    assert.equal((await call("GET", LOCAL_APK_PATH)).status, 404, "nothing to serve yet");
+
+    fs.mkdirSync(path.join(root, "kiosk-app"));
+    fs.writeFileSync(path.join(root, "kiosk-app", "time-clock.apk"), "");
+    assert.notEqual(apkUrl(), LOCAL_APK_PATH, "an empty file doesn't count");
+    fs.writeFileSync(path.join(root, "kiosk-app", "time-clock.apk"), "<html>not an app</html>");
+    assert.notEqual(apkUrl(), LOCAL_APK_PATH, "a file that isn't a zip doesn't count");
+    assert.equal((await call("GET", LOCAL_APK_PATH)).status, 404);
+
+    const apk = Buffer.from("PK\x03\x04 fake apk body");
+    fs.writeFileSync(path.join(root, "kiosk-app", "time-clock.apk"), apk);
+    assert.equal(apkUrl(), LOCAL_APK_PATH);
+    assert.deepEqual((await call("GET", "/api/kiosk/app")).body, { url: LOCAL_APK_PATH }, "no HEAD check needed for the local copy");
+    process.env.KIOSK_APK_URL = "https://files.example.com/tc.apk";
+    assert.equal(apkUrl(), "https://files.example.com/tc.apk", "KIOSK_APK_URL still wins");
+    delete process.env.KIOSK_APK_URL;
+
+    // Downloadable without a device token, also on the kiosk-only hostname
+    process.env.KIOSK_HOST = "clock.example.com";
+    const r = await new Promise<{ status: number; type: string; disp: string; body: Buffer }>((resolve, reject) => {
+      const q = http.request({ host: "127.0.0.1", port, path: LOCAL_APK_PATH, headers: { Host: "clock.example.com" } }, (res) => {
+        const parts: Buffer[] = []; res.on("data", (c) => parts.push(c));
+        res.on("end", () => resolve({ status: res.statusCode!, type: String(res.headers["content-type"]), disp: String(res.headers["content-disposition"]), body: Buffer.concat(parts) }));
+      });
+      q.on("error", reject); q.end();
+    });
+    assert.equal(r.status, 200);
+    assert.match(r.type, /application\/vnd\.android\.package-archive/);
+    assert.match(r.disp, /attachment; filename="time-clock\.apk"/);
+    assert.deepEqual(r.body, apk);
+  } finally {
+    delete process.env.REPO_URL;
+    delete process.env.KIOSK_HOST;
+    if (prevRoot === undefined) delete process.env.PAYROLL_ROOT; else process.env.PAYROLL_ROOT = prevRoot;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("manager PIN guards kiosk settings and unpairing", async () => {
   const dev = await A("POST", `/api/sites/${siteId}/kiosk-devices`, { name: "Locked tablet" });
   const tok = dev.body.token;

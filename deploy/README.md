@@ -26,6 +26,19 @@ curl -fsSL -H "Authorization: Bearer YOUR_TOKEN" \
 
 The token is stored on the server (readable only by root) so automatic updates keep working. Prefer no tokens? Run with `--deploy-key` and the installer creates a key for you to paste into the repository's *Settings → Deploy keys*.
 
+### Making the repository private later
+
+Servers installed while the repository was public download updates without signing in. Before you make it private, give each server read-only access, or its updates stop:
+
+```bash
+sudo payroll github status        # shows whether this server would still get updates
+sudo payroll github token         # paste a fine-grained token: this repository only, Contents: Read-only
+# or, with no token to renew:
+sudo payroll github deploy-key    # prints a key to add under the repository's Settings → Deploy keys
+```
+
+A deploy key never expires and only opens this one repository. A token can expire; GitHub emails you before it does, and you renew it with the same command. If access stops working, Settings → Software update in the app says so and names the command to run. The kiosk's Android app download keeps working too: the server fetches it from the `android-apk` branch with the same access.
+
 ### What the installer asks
 
 1. **Administrator username and password.** The first account is created right there on the server, before anything is reachable from the internet, so nobody else can claim it.
@@ -43,6 +56,7 @@ Running the installer again is safe: it repairs or upgrades the install and keep
 | `sudo payroll rollback` | Go back to the previous version |
 | `sudo payroll backup` / `backups` / `restore FILE` | Save, list and restore data backups |
 | `sudo payroll auto-update on\|off` | Turn automatic updates on or off |
+| `sudo payroll github status\|token\|deploy-key` | Check or give this server read-only access to the app's GitHub repository (needed when it is private) |
 | `sudo payroll tunnel setup\|status\|remove` | Manage the Cloudflare Tunnel |
 | `sudo payroll tunnel hosts --kiosk kiosk.example.com` | Tell the app which address is the kiosk (and `--app` for the admin) |
 | `sudo payroll admin reset-password` | Reset an administrator's password |

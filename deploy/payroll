@@ -191,11 +191,20 @@ update_run() {
 
   [[ $auto == 1 ]] || step "Checking for updates"
   [[ $auto == 1 ]] || set_status checking "$old_sha" "" ""
-  if ! git_repo fetch --quiet --prune origin "+refs/heads/$branch:refs/remotes/origin/$branch" 2>&1; then
-    set_status failed "$old_sha" "" "Could not reach the update server."
-    echo "Could not reach the update server (git fetch failed). Nothing was changed." >&2
+  local fetch_err
+  if ! fetch_err="$(git_repo fetch --quiet --prune origin "+refs/heads/$branch:refs/remotes/origin/$branch" 2>&1)"; then
+    [[ -n "$fetch_err" ]] && printf '%s\n' "$fetch_err"
+    if [[ "$(repo_access_problem "$fetch_err")" == auth ]]; then
+      set_status failed "$old_sha" "" "$REPO_AUTH_MESSAGE"
+      echo "GitHub refused access to $(env_get REPO_URL). Nothing was changed." >&2
+      echo "Give this server read-only access: sudo payroll github token   (or: sudo payroll github deploy-key)" >&2
+    else
+      set_status failed "$old_sha" "" "Could not reach the update server."
+      echo "Could not reach the update server (git fetch failed). Nothing was changed." >&2
+    fi
     return 1
   fi
+  sync_kiosk_apk
   if [[ -n "$ref" ]]; then
     git_repo fetch --quiet --tags origin 2>/dev/null || true
     git_repo fetch --quiet origin "+refs/heads/$ref:refs/remotes/origin/$ref" 2>/dev/null || true
@@ -678,6 +687,17 @@ cmd_doctor() {
     else flag "Cloudflare Tunnel is configured but cloudflared is not running" "Fix: sudo systemctl restart cloudflared   (details: payroll tunnel status)"; fi
   fi
 
+  local url err why
+  url="$(env_get REPO_URL)"
+  if [[ -n "$url" ]]; then
+    if err="$(github_tested_ok "$url")"; then pass "Update source reachable ($(repo_auth_kind "$url"))"
+    else
+      why="$(repo_access_problem "$err")"
+      if [[ "$why" == auth ]]; then flag "GitHub refuses this server's access to $url" "Fix: sudo payroll github token   (or: sudo payroll github deploy-key)"
+      else flag "Cannot reach the update source $url" "Check the internet connection, then: sudo payroll github status"; fi
+    fi
+  fi
+
   if command -v timedatectl >/dev/null && has_systemd; then
     tz="$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)"
     if [[ "$tz" == yes ]]; then pass "Clock synchronised"
@@ -746,6 +766,7 @@ cmd_help() {
   h "update [--ref REF] [--force]" "Install the newest version (rolls back if it fails)"
   h "rollback" "Go back to the previous version"
   h "auto-update on|off|status" "Automatic updates every 10 minutes"
+  h "github status|token|deploy-key" "Read access to the app's GitHub repository (needed when it is private)"
   t "Data"
   h "backup" "Save a backup of all data now"
   h "backups" "List backups"
@@ -803,6 +824,189 @@ cmd_android() {
   if [[ -n "$kiosk" ]]; then row "Check" "https://${kiosk%%,*}/.well-known/assetlinks.json"; fi
 }
 
+# ── GitHub access (for updates once the repository is private) ───────────────
+repo_auth_kind() {
+  local url="$1"
+  if [[ "$url" == https://github.com/* && -s "$PAYROLL_ETC/github-token" ]]; then echo "token"
+  elif [[ "$url" == git@* || "$url" == ssh://* ]] && [[ -s "$PAYROLL_ETC/deploy_key" ]]; then echo "deploy key"
+  else echo "no key"; fi
+}
+
+# Prints "public", "private" or nothing (unknown), asking GitHub without credentials.
+repo_visibility() {
+  local slug code
+  slug="$(github_slug "$1")"; [[ -n "$slug" ]] && command -v curl >/dev/null || return 0
+  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "https://api.github.com/repos/$slug" 2>/dev/null || true)"
+  case "$code" in 200) echo public ;; 404) echo private ;; esac
+}
+
+repo_url_or_die() {
+  local url; url="$(env_get REPO_URL)"
+  [[ -n "$url" ]] || die "No REPO_URL in $PAYROLL_ENV_FILE. Re-run the installer."
+  echo "$url"
+}
+
+# Point the stored setting and the source clone at a new URL.
+use_repo_url() {
+  env_set REPO_URL "$1"
+  if [[ -d "$PAYROLL_REPO_DIR" ]]; then git_repo remote set-url origin "$1"; fi
+}
+
+github_tested_ok() {
+  local branch; branch="$(env_get BRANCH)"; branch="${branch:-main}"
+  { git_anywhere ls-remote --exit-code -h "$1" "$branch" >/dev/null; } 2>&1
+}
+
+# github_token_check FILE SLUG -> prints one word:
+#   ok       GitHub accepted the token and it can see the repository
+#   bad      GitHub rejected the token (wrong, expired or revoked)
+#   norepo   the token is valid but cannot see this repository
+#   unknown  could not ask (no curl, no connection, or the answer wasn't a signed-in one)
+# Uses the GitHub API, not git: on a public repository git falls back to anonymous
+# access and accepts any token. A signed-in API answer is told apart from an
+# anonymous one by its rate limit (5000+ an hour vs 60). The token goes to curl
+# through a config on stdin, never in argv.
+github_token_check() {
+  local file="$1" slug="$2" tok head code limit
+  command -v curl >/dev/null || { echo unknown; return 0; }
+  tok="$(tr -d '[:space:]' <"$file" 2>/dev/null)"
+  # GitHub tokens are letters, digits, _ and -; anything else (quotes!) could break the curl config.
+  [[ -n "$tok" && "$tok" =~ ^[A-Za-z0-9_-]+$ ]] || { echo bad; return 0; }
+  head="$(printf 'header = "Authorization: Bearer %s"\n' "$tok" | curl -sS -o /dev/null -D - --max-time 15 -K - \
+    -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$slug" 2>/dev/null || true)"
+  code="$(sed -n 's#^HTTP/[0-9.]* \([0-9]*\).*#\1#p' <<<"$head" | tail -n1)"
+  limit="$(tr -d '\r' <<<"$head" | sed -n 's/^[Xx]-[Rr]ate[Ll]imit-[Ll]imit: *\([0-9]*\).*/\1/p' | tail -n1)"
+  case "$code" in
+    401) echo bad ;;
+    403|404) if [[ "${limit:-0}" -gt 60 ]]; then echo norepo; else echo unknown; fi ;;
+    200) if [[ "${limit:-0}" -gt 60 ]]; then echo ok; else echo unknown; fi ;;
+    *) echo unknown ;;
+  esac
+}
+
+cmd_github() {
+  local sub="${1:-status}"
+  [[ $# -gt 0 ]] && shift
+  case "$sub" in
+    status|check) cmd_github_status ;;
+    token)        cmd_github_token "$@" ;;
+    deploy-key|key) cmd_github_deploy_key ;;
+    *) die "Usage: payroll github status | token [--stdin] | deploy-key" ;;
+  esac
+}
+
+cmd_github_status() {
+  local url vis err
+  url="$(repo_url_or_die)"
+  row "Repository" "$url"
+  row "Access" "$(repo_auth_kind "$url")"
+  vis="$(repo_visibility "$url")"
+  [[ -n "$vis" ]] && row "Visibility" "$vis"
+  if err="$(github_tested_ok "$url")"; then
+    if [[ "$vis" == private ]]; then ok "This server can download updates."; return 0; fi
+    case "$(repo_auth_kind "$url")" in
+      "no key")
+        ok "This server can download updates while the repository is public."
+        warn "It has no access of its own. Before making it private, run: sudo payroll github token   (or: sudo payroll github deploy-key)"
+        ;;
+      token)
+        case "$(github_token_check "$PAYROLL_ETC/github-token" "$(github_slug "$url")")" in
+          ok) ok "This server can download updates, and GitHub accepts its token."
+              warn "While the repository is public, GitHub can't show whether the token may read it once private. Check the token lists $(github_slug "$url") with Contents: Read-only."
+              ;;
+          bad)
+              bad "GitHub rejects the stored token (wrong, expired or revoked). Updates work now only because the repository is public."
+              fix "Fix: sudo payroll github token"
+              return 1 ;;
+          norepo)
+              bad "The stored token can't see $(github_slug "$url"). Updates will stop once the repository is private."
+              fix "Fix: give the token access to this repository, or: sudo payroll github token"
+              return 1 ;;
+          *)  ok "This server can download updates while the repository is public."
+              warn "Could not ask GitHub whether the stored token is valid, so it is not verified."
+              ;;
+        esac
+        ;;
+      *) ok "This server can download updates (deploy key)." ;;
+    esac
+  else
+    if [[ "$(repo_access_problem "$err")" == auth ]]; then
+      bad "GitHub refuses access. Run: sudo payroll github token   (or: sudo payroll github deploy-key)"
+    else
+      bad "Cannot reach GitHub right now. Check the internet connection."
+    fi
+    printf '%s\n' "$err" | sed 's/^/      /' | head -n 5
+    return 1
+  fi
+}
+
+cmd_github_token() {
+  local tok="" url slug tmp err
+  url="$(ssh_to_https "$(repo_url_or_die)")"
+  [[ "$url" == https://github.com/* ]] || die "Tokens are for GitHub repositories; REPO_URL is $url."
+  slug="$(github_slug "$url")"
+  if [[ "${1:-}" == --stdin ]]; then IFS= read -r tok || true
+  else
+    info "Create a token at https://github.com/settings/personal-access-tokens/new"
+    info "Repository access: Only select repositories → $slug.  Permissions: Contents → Read-only."
+    ask_secret tok "Paste the token (it is not shown)"
+  fi
+  tok="$(printf '%s' "$tok" | tr -d '[:space:]')"
+  [[ -n "$tok" ]] || die "No token given. Nothing was changed."
+  mkdir -p "$PAYROLL_ETC"
+  tmp="$(mktemp "$PAYROLL_ETC/.github-token.XXXXXX")"
+  chmod 600 "$tmp"; printf '%s\n' "$tok" >"$tmp"
+  # 1) The token itself, through the API (git alone accepts any token on a public repository).
+  case "$(github_token_check "$tmp" "$slug")" in
+    ok) ;;
+    bad) rm -f "$tmp"; die "GitHub rejected that token (wrong, expired or revoked). Nothing was changed." ;;
+    norepo) rm -f "$tmp"; die "That token is valid but can't see $slug. Give it access to this repository (Contents: Read-only). Nothing was changed." ;;
+    *) rm -f "$tmp"; die "Could not check the token with GitHub (no connection, or curl is missing). Nothing was changed; try again." ;;
+  esac
+  # 2) Downloading with it, the way updates do.
+  if ! err="$(PAYROLL_TOKEN_FILE="$tmp" github_tested_ok "$url")"; then
+    rm -f "$tmp"
+    printf '%s\n' "$err" | sed 's/^/    /' | head -n 5 >&2
+    die "GitHub did not accept that token for $slug. Nothing was changed."
+  fi
+  mv -f "$tmp" "$PAYROLL_ETC/github-token"
+  use_repo_url "$url"
+  ok "Token saved (readable by root only). Updates now sign in to GitHub with it."
+  if [[ "$(repo_visibility "$url")" != private ]]; then
+    warn "GitHub accepts the token, but while the repository is public it can't show whether the token may read it once private."
+    info "Check the token's Repository access lists $slug with Contents: Read-only. After making it private, run: sudo payroll github status"
+  fi
+  info "Tokens can expire: GitHub emails you a week before. Renew it with this same command."
+}
+
+cmd_github_deploy_key() {
+  local url slug i _go err
+  url="$(repo_url_or_die)"
+  [[ -n "$(github_slug "$url")" ]] || die "Deploy keys are for GitHub repositories; REPO_URL is $url."
+  slug="$(github_slug "$url")"
+  command -v ssh-keygen >/dev/null || die "ssh-keygen is missing. Install it with: sudo apt-get install -y openssh-client"
+  if [[ ! -s "$PAYROLL_ETC/deploy_key" ]]; then
+    ssh-keygen -q -t ed25519 -N "" -C "payroll@$(hostname)" -f "$PAYROLL_ETC/deploy_key"
+    chmod 600 "$PAYROLL_ETC/deploy_key"
+  fi
+  url="git@github.com:$slug.git"
+  printf '\n    Add this key at %shttps://github.com/%s/settings/keys/new%s\n' "$C_BOLD" "$slug" "$C_RESET"
+  printf '    (title: payroll server, leave "Allow write access" unticked)\n\n    %s\n\n' "$(cat "$PAYROLL_ETC/deploy_key.pub")"
+  for i in 1 2 3 4 5; do
+    _go=""; ask _go "Press Enter once the key is added" ""
+    if err="$(github_tested_ok "$url")"; then
+      use_repo_url "$url"
+      rm -f "$PAYROLL_ETC/github-token"
+      ok "Deploy key works. Updates now use it."
+      return 0
+    fi
+    [[ "${PAYROLL_NONINTERACTIVE:-0}" == 1 ]] && break
+    warn "Still no access (attempt $i). Check the key was saved on $slug."
+  done
+  printf '%s\n' "$err" | sed 's/^/    /' | head -n 5 >&2
+  die "Could not reach $slug with the deploy key. Nothing was changed; run this again once it is added."
+}
+
 main() {
   local cmd="${1:-help}"
   [[ $# -gt 0 ]] && shift
@@ -830,6 +1034,7 @@ main() {
     tunnel)              cmd_tunnel "$@" ;;
     admin)               cmd_admin "$@" ;;
     android)             cmd_android "$@" ;;
+    github|repo-access)  cmd_github "$@" ;;
     open|url|urls)       cmd_open ;;
     doctor)              cmd_doctor ;;
     uninstall)           cmd_uninstall "$@" ;;

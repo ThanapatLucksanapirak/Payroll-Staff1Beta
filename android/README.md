@@ -52,10 +52,16 @@ for Chrome when Android asks.
   while the kiosk is full screen, and until an APK has been published.
 * Each new workflow run replaces the APK. Tablets update by downloading it again
   (the version code must go up each time).
-* The server checks `https://github.com/<owner>/<repo>/releases/download/time-clock-apk/time-clock.apk`
-  using `REPO_URL`. If the repository is private, the tablets can't download
-  from it, so host the file somewhere public and set `KIOSK_APK_URL=https://…`
-  in `/etc/payroll/payroll.env`, then run `sudo payroll restart`.
+* The workflow also commits the APK to the **android-apk** branch. Servers set
+  up with the Linux installer fetch that branch along with each update check
+  (every 10 minutes with automatic updates on), using their own GitHub access,
+  and hand the file out themselves at `/api/kiosk/app/time-clock.apk`. This keeps
+  working when the repository is private.
+* Without that copy the server links to
+  `https://github.com/<owner>/<repo>/releases/download/time-clock-apk/time-clock.apk`
+  (only works while the repository is public). To host the file somewhere else,
+  set `KIOSK_APK_URL=https://…` in `/etc/payroll/payroll.env`, then run
+  `sudo payroll restart`; it takes priority over both.
 * A copy installed this way is signed with your upload key, and a copy from
   Play is signed with Google's key. Android won't update one with the other, so
   pick one route per tablet (uninstall first to switch).

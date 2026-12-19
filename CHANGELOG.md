@@ -3,8 +3,13 @@
 Plain-language notes for each update, newest first. They appear in the app under
 Settings → About, next to the matching update.
 
-Add an entry with every pull request: a `## YYYY-MM-DD · Title (#PR)` heading and a
+Add an entry with every pull request: a `## YYYY-MM-DD · Title (#74)` heading and a
 few short bullets written for the people who use the app, not for developers.
+
+## 2026-12-19 · Updates keep working when the code is private (#74)
+- The app's code on GitHub can now be made private without breaking updates. On the server, `sudo payroll github token` (or `deploy-key`) gives it read-only access, and `sudo payroll github status` shows whether it would still get updates.
+- If GitHub ever turns the server away, Settings → Software update now says so and names the command to fix it, instead of "Could not reach the update server".
+- The kiosk's "Get the Android app" button keeps working with a private repository: the server keeps its own copy of the app and hands it out itself.
 
 ## 2026-11-29 · Toast hours land on the right person (#73)
 - When you add shifts from a Toast file (CSV or PDF), people linked to Toast on the Employees page are put under the name used here, even if Toast knows them by another name. The review step lists each name it matched.
