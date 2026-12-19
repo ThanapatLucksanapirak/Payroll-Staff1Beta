@@ -211,6 +211,31 @@ export async function findUserByName(username: string) {
   return (await listUsers({ fresh: true })).find((u) => sameName(u.username, username)) ?? null;
 }
 
+/**
+ * The one active account an email address belongs to: its notification email, or
+ * a sign-in username that is that email. Used by single sign-on, which only ever
+ * signs in to accounts that already exist. Two active accounts with the same
+ * email match neither (nobody is guessed).
+ */
+export async function findActiveUserByEmail(email: string): Promise<{ user: UserRecord; reason?: undefined } | { user: null; reason: "none" | "ambiguous" }> {
+  const want = email.trim().toLowerCase();
+  if (!want || !want.includes("@")) return { user: null, reason: "none" };
+  const users = await listUsers({ fresh: true }).catch(() => listUsers());
+  const matches = users.filter((u) => u.active && ((u.notificationEmail ?? "").trim().toLowerCase() === want || u.username.trim().toLowerCase() === want));
+  if (matches.length === 1) return { user: matches[0] };
+  return { user: null, reason: matches.length ? "ambiguous" : "none" };
+}
+
+/** Record a sign-in that didn't go through authenticate (single sign-on). */
+export async function markSignedIn(user: UserRecord): Promise<UserRecord> {
+  const now = new Date().toISOString();
+  await mutate((all) => {
+    const u = all.find((x) => x.id === user.id);
+    if (u) u.lastLoginAt = now;
+  }).catch(() => undefined); // database down: still let them in
+  return { ...user, lastLoginAt: now };
+}
+
 /** True until the first account exists (or a legacy password can be migrated). */
 /** Always re-reads the database: an owner may have just been created by the CLI in another process. */
 export async function setupRequired(): Promise<boolean> {

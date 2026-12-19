@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { Clock, Smartphone } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Clock, KeyRound, Smartphone } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -7,8 +7,23 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { api, errorMessage, session } from "@/lib/api";
 import { BrandPanel } from "@/components/BrandPanel";
 import { TwoFactorStep } from "@/components/TwoFactorLogin";
+import { ssoMessage } from "@shared/sso";
 
-export function LoginPage({ appName, setupRequired, dbError, onDone }: { appName: string; setupRequired: boolean; dbError?: string | null; onDone: () => void }) {
+type SecondStep = { kind: "verify" | "setup"; ticket: string; method?: "app" | "email"; sentTo?: string; emailError?: string };
+
+/** The outcome the server left in the address after single sign-on ("/?sso=unknown"), read once and removed. */
+function takeSsoOutcome(): string {
+  try {
+    const url = new URL(window.location.href);
+    const code = url.searchParams.get("sso") ?? "";
+    if (!code) return "";
+    url.searchParams.delete("sso");
+    window.history.replaceState(null, "", url.pathname + url.search + url.hash);
+    return code;
+  } catch { return ""; }
+}
+
+export function LoginPage({ appName, setupRequired, sso = false, dbError, onDone }: { appName: string; setupRequired: boolean; /** Show "Sign in with a passkey" (single sign-on is set up on the server). */ sso?: boolean; dbError?: string | null; onDone: () => void }) {
   const [username, setUsername] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [password, setPassword] = useState("");
@@ -19,11 +34,27 @@ export function LoginPage({ appName, setupRequired, dbError, onDone }: { appName
   const [error, setError] = useState("");
   const [showPw, setShowPw] = useState(false);
   /** Second sign-in step (two-factor), after a correct password. */
-  const [second, setSecond] = useState<{ kind: "verify" | "setup"; ticket: string; method?: "app" | "email"; sentTo?: string; emailError?: string } | null>(null);
+  const [second, setSecond] = useState<SecondStep | null>(null);
+  const [ssoBusy, setSsoBusy] = useState(false);
+  /** What came back from single sign-on (kept apart from password errors, which add a username hint). */
+  const [ssoError, setSsoError] = useState("");
+
+  // Back from single sign-on: show what happened, or carry on to the two-factor step.
+  useEffect(() => {
+    const outcome = takeSsoOutcome();
+    if (!outcome) return;
+    if (outcome !== "2fa") { setSsoError(ssoMessage(outcome)); return; }
+    let gone = false;
+    api<{ twoFactor: "verify" | "setup"; ticket: string; method?: "app" | "email"; sentTo?: string; emailError?: string }>("POST", "/api/auth/oidc/pending")
+      .then((r) => { if (!gone) setSecond({ kind: r.twoFactor, ticket: r.ticket, method: r.method, sentTo: r.sentTo, emailError: r.emailError }); })
+      .catch(() => { if (!gone) setSsoError(ssoMessage("failed")); });
+    return () => { gone = true; };
+  }, []);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
+    setSsoError("");
     if (setupRequired && password !== confirm) { setError("The passwords don't match."); return; }
     if (setupRequired && password.length < 8) { setError("Use at least 8 characters."); return; }
     if (setupRequired && !username.trim()) { setError("Choose a username."); return; }
@@ -60,6 +91,7 @@ export function LoginPage({ appName, setupRequired, dbError, onDone }: { appName
         <div className="mx-auto w-full max-w-[380px] min-[861px]:my-auto">
           <h1 className="font-display text-[30px] font-semibold leading-[1.1] tracking-[-0.02em] min-[861px]:text-[36px]">{heading}</h1>
           <p className="mb-6 mt-2.5 text-[15px] leading-[22px] text-muted-foreground min-[861px]:mb-8">{lede}</p>
+          {ssoError && !second && <p className="mb-[18px] rounded-[10px] bg-danger-soft px-3.5 py-2.5 text-[13px] font-medium leading-[18px] text-danger" role="alert" data-testid="text-sso-error">{ssoError}</p>}
           {second ? (
             <TwoFactorStep {...second} appName={appName} onBack={(msg) => { setSecond(null); setError(msg ?? ""); }} onDone={() => { session.set(); onDone(); }} />
           ) : (
@@ -113,6 +145,22 @@ export function LoginPage({ appName, setupRequired, dbError, onDone }: { appName
               {setupRequired ? (busy ? "Creating account…" : "Create owner account") : busy ? "Signing in…" : "Sign in"}
             </Button>
           </form>
+          )}
+          {!second && !setupRequired && sso && (
+            <>
+              <div className="mb-4 mt-6 flex items-center gap-3 text-[12.5px] text-muted-foreground before:h-px before:flex-1 before:bg-border after:h-px after:flex-1 after:bg-border">or</div>
+              {/* A plain link: the server sends the browser on to the sign-in service. */}
+              <a
+                href="/api/auth/oidc/start"
+                onClick={() => setSsoBusy(true)}
+                aria-busy={ssoBusy || undefined}
+                className="flex h-12 w-full items-center justify-center gap-2 rounded-[10px] border border-input bg-card text-[15px] font-semibold text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/35"
+                data-testid="link-sso"
+              >
+                <KeyRound className="h-[18px] w-[18px] text-muted-foreground" />{ssoBusy ? "Opening sign-in…" : "Sign in with a passkey"}
+              </a>
+              <p className="mt-[7px] text-[12.5px] leading-[18px] text-muted-foreground">Uses your Shijiri sign-in. Works on devices connected to Tailscale.</p>
+            </>
           )}
           {!second && !setupRequired && (
             <>

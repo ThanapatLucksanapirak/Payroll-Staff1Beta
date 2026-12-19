@@ -18,6 +18,7 @@ import { currentUser, requireAuth, resetTagCache } from "./auth";
 import { authorize, csrfGuard } from "./access";
 import { AUDIT_PREFIX, actorOf, audit as auditEntry, auditTrail } from "./audit";
 import { registerAuthRoutes } from "./authRoutes";
+import { OIDC_PUBLIC } from "./oidc";
 import { registerUpdateRoutes } from "./updates";
 import { registerAboutRoutes } from "./about";
 import { USERS_KEY, canAccessSite, toPublic } from "./users";
@@ -285,7 +286,7 @@ const MAINTENANCE_ROUTES = [/^\/backup\/restore\/?$/, /^\/backups\/[^/]+\/restor
 
 export function registerRoutes(app: Express) {
   // /live checks its own short-lived ticket (EventSource cannot send headers).
-  const PUBLIC = new Set(["/health", "/auth/status", "/auth/login", "/auth/setup", "/auth/logout", "/live", "/email/google/callback", ...TWO_FACTOR_PUBLIC]);
+  const PUBLIC = new Set(["/health", "/auth/status", "/auth/login", "/auth/setup", "/auth/logout", "/live", "/email/google/callback", ...TWO_FACTOR_PUBLIC, ...OIDC_PUBLIC]);
   app.use(kioskHostGuard()); // KIOSK_HOST: serve only the kiosk on that hostname
   // While a restore or database switch runs, other changes (punches included) get a short 503 "try again"
   app.use("/api", maintenanceGate((p) => MAINTENANCE_ROUTES.some((r) => r.test(p))));

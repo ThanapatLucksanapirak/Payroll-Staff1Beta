@@ -1,0 +1,441 @@
+// Single sign-on (OpenID Connect): the extra "Sign in with a passkey" button on
+// the admin sign-in page. A stand-in sign-in service runs on this machine.
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import http from "node:http";
+import { createHash, createSign, generateKeyPairSync, randomBytes } from "node:crypto";
+import type { AddressInfo } from "node:net";
+import type { Server } from "node:http";
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "payroll-oidc-"));
+process.env.DATA_DIR = dir;
+process.env.BACKUPS = "off";
+delete process.env.SETUP_CODE;
+delete process.env.SUPABASE_URL;
+delete process.env.APP_PASSWORD;
+delete process.env.KIOSK_HOST;
+delete process.env.OIDC_ISSUER;
+delete process.env.OIDC_CLIENT_ID;
+delete process.env.OIDC_CLIENT_SECRET;
+delete process.env.OIDC_REDIRECT_URI;
+
+const CLIENT_ID = "payroll-client";
+const CLIENT_SECRET = "s3cr3t-value-never-shown";
+
+let base = "";
+let port = 0;
+let server: Server;
+let idp: Server;
+let issuer = "";
+let users: typeof import("../server/users");
+let twofactor: typeof import("../server/twofactor");
+let oidc: typeof import("../server/oidc");
+let auditMod: typeof import("../server/audit");
+
+// ── Stand-in sign-in service ─────────────────────────────────────────────────
+const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const other = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const KID = "test-key-1";
+const b64 = (v: object | Buffer) => (Buffer.isBuffer(v) ? v : Buffer.from(JSON.stringify(v))).toString("base64url");
+function signJwt(claims: object, key = privateKey, header: object = { alg: "RS256", kid: KID, typ: "JWT" }) {
+  const head = `${b64(header)}.${b64(claims)}`;
+  return `${head}.${createSign("RSA-SHA256").update(head).sign(key).toString("base64url")}`;
+}
+
+interface Grant { claims: Record<string, unknown>; challenge: string; redirectUri: string; idToken?: string }
+const grants = new Map<string, Grant>();
+const idpLog = { discovery: 0, token: 0, lastAuth: "", lastBody: "" };
+let idpDown = false;
+
+function startIdp(): Promise<void> {
+  idp = http.createServer((req, res) => {
+    const url = new URL(req.url ?? "/", issuer);
+    const json = (status: number, body: unknown) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
+    if (idpDown) { res.writeHead(503, { "Content-Type": "text/html" }); return res.end("<html>down</html>"); }
+    if (url.pathname === "/.well-known/openid-configuration") {
+      idpLog.discovery++;
+      return json(200, {
+        issuer, authorization_endpoint: `${issuer}/authorize`, token_endpoint: `${issuer}/api/oidc/token`, jwks_uri: `${issuer}/jwks`,
+        userinfo_endpoint: `${issuer}/userinfo`, code_challenge_methods_supported: ["S256"], token_endpoint_auth_methods_supported: ["client_secret_basic"],
+      });
+    }
+    if (url.pathname === "/jwks") return json(200, { keys: [{ ...publicKey.export({ format: "jwk" }), kid: KID, use: "sig", alg: "RS256" }] });
+    if (url.pathname === "/api/oidc/token" && req.method === "POST") {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        idpLog.token++;
+        idpLog.lastAuth = String(req.headers.authorization ?? "");
+        idpLog.lastBody = body;
+        const p = new URLSearchParams(body);
+        const [id, secret] = Buffer.from(idpLog.lastAuth.replace(/^Basic /, ""), "base64").toString("utf8").split(":").map(decodeURIComponent);
+        if (id !== CLIENT_ID || secret !== CLIENT_SECRET) return json(401, { error: "invalid_client" });
+        const g = grants.get(p.get("code") ?? "");
+        grants.delete(p.get("code") ?? ""); // a code works once
+        if (!g || p.get("grant_type") !== "authorization_code" || p.get("redirect_uri") !== g.redirectUri) return json(400, { error: "invalid_grant" });
+        const verifier = p.get("code_verifier") ?? "";
+        if (createHash("sha256").update(verifier).digest("base64url") !== g.challenge) return json(400, { error: "invalid_grant", error_description: "PKCE" });
+        json(200, { access_token: "at-" + randomBytes(6).toString("hex"), token_type: "Bearer", expires_in: 3600, id_token: g.idToken ?? signJwt(g.claims) });
+      });
+      return;
+    }
+    json(404, { error: "not_found" });
+  });
+  return new Promise((r) => idp.listen(0, "127.0.0.1", () => { issuer = `http://127.0.0.1:${(idp.address() as AddressInfo).port}`; r(); }));
+}
+
+// ── Browser stand-in ─────────────────────────────────────────────────────────
+type Jar = Map<string, string>;
+function keep(jar: Jar, res: Response) {
+  for (const c of res.headers.getSetCookie()) {
+    const [pair] = c.split(";");
+    const i = pair.indexOf("=");
+    const name = pair.slice(0, i).trim(), value = pair.slice(i + 1);
+    if (!value || /expires=Thu, 01 Jan 1970/i.test(c) || /max-age=0/i.test(c)) jar.delete(name);
+    else jar.set(name, value);
+  }
+}
+const cookieHeader = (jar: Jar) => [...jar].map(([k, v]) => `${k}=${v}`).join("; ");
+
+async function go(jar: Jar, method: string, url: string, body?: unknown) {
+  const headers: Record<string, string> = { "X-Requested-With": "payroll" };
+  if (jar.size) headers.Cookie = cookieHeader(jar);
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  const res = await fetch(base + url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), redirect: "manual" });
+  keep(jar, res);
+  const text = await res.text();
+  let json: any = null;
+  try { json = text ? JSON.parse(text) : null; } catch { json = text; }
+  return { status: res.status, body: json, text, location: res.headers.get("location") ?? "", setCookie: res.headers.getSetCookie() };
+}
+
+/** Press the button: returns what the sign-in service was asked. */
+async function start(jar: Jar) {
+  const r = await go(jar, "GET", "/api/auth/oidc/start");
+  assert.equal(r.status, 302, r.text);
+  const u = new URL(r.location);
+  return { r, u, state: u.searchParams.get("state") ?? "", nonce: u.searchParams.get("nonce") ?? "", challenge: u.searchParams.get("code_challenge") ?? "", redirectUri: u.searchParams.get("redirect_uri") ?? "" };
+}
+
+const baseClaims = (nonce: string, extra: Record<string, unknown> = {}) => ({
+  iss: issuer, aud: CLIENT_ID, sub: "sub-" + randomBytes(4).toString("hex"), iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + 300, nonce, ...extra,
+});
+
+/** The whole round trip for one person; `tweak` changes what the sign-in service says. */
+async function sso(jar: Jar, email: string, tweak: { claims?: Record<string, unknown>; idToken?: (claims: Record<string, unknown>) => string } = {}) {
+  const s = await start(jar);
+  const code = "code-" + randomBytes(6).toString("hex");
+  const claims = baseClaims(s.nonce, { email, email_verified: true, ...(tweak.claims ?? {}) });
+  grants.set(code, { claims, challenge: s.challenge, redirectUri: s.redirectUri, idToken: tweak.idToken?.(claims) });
+  const r = await go(jar, "GET", `/api/auth/oidc/callback?code=${code}&state=${encodeURIComponent(s.state)}`);
+  return { ...r, start: s };
+}
+
+const signedIn = async (jar: Jar) => (await go(jar, "GET", "/api/auth/me"));
+const auditRows = async (action: string) => { await auditMod.flushAudit(); return (await auditMod.queryAudit({ action, limit: 500 })).entries; };
+
+before(async () => {
+  await startIdp();
+  const express = (await import("express")).default;
+  const { createServer } = await import("node:http");
+  const routes = await import("../server/routes");
+  const { initDatabase } = await import("../server/db");
+  users = await import("../server/users");
+  twofactor = await import("../server/twofactor");
+  oidc = await import("../server/oidc");
+  auditMod = await import("../server/audit");
+  await initDatabase();
+  await users.createUser(null, { username: "boss", displayName: "The Boss", password: "owner password", role: "owner", notificationEmail: "Owner@Example.com" });
+  await users.createUser(null, { username: "ana@example.com", password: "admin password", role: "admin" });
+  await users.createUser(null, { username: "mgr", password: "manager password", role: "manager", notificationEmail: "mgr@example.com" });
+  await users.createUser(null, { username: "gone", password: "gone password 1", role: "admin", notificationEmail: "gone@example.com", active: false });
+  await users.createUser(null, { username: "twin1", password: "twin password 1", role: "viewer", notificationEmail: "twin@example.com" });
+  await users.createUser(null, { username: "twin2", password: "twin password 2", role: "viewer", notificationEmail: "twin@example.com" });
+  await users.createUser(null, { username: "coder", password: "coder password", role: "admin", notificationEmail: "coder@example.com" });
+  const app = express();
+  app.use(express.json({ limit: "1mb" }));
+  routes.registerRoutes(app);
+  server = createServer(app);
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  port = (server.address() as AddressInfo).port;
+  base = `http://127.0.0.1:${port}`;
+});
+
+after(async () => {
+  await new Promise<void>((r) => server.close(() => r()));
+  await new Promise<void>((r) => idp.close(() => r()));
+  const { closeDatabase } = await import("../server/db");
+  closeDatabase();
+  try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* Windows keeps the database file open a moment longer */ }
+});
+
+function configure() {
+  process.env.OIDC_ISSUER = issuer;
+  process.env.OIDC_CLIENT_ID = CLIENT_ID;
+  process.env.OIDC_CLIENT_SECRET = CLIENT_SECRET;
+  process.env.OIDC_REDIRECT_URI = `${base}/api/auth/oidc/callback`;
+  oidc.resetOidcForTests();
+}
+
+test("off unless all three settings are there: no button, and the routes don't exist", async () => {
+  const jar: Jar = new Map();
+  assert.equal((await go(jar, "GET", "/api/auth/status")).body.sso, false);
+  assert.equal((await go(jar, "GET", "/api/auth/oidc/start")).status, 404);
+  assert.equal((await go(jar, "GET", "/api/auth/oidc/callback?code=x&state=y")).status, 404);
+  process.env.OIDC_ISSUER = issuer;
+  process.env.OIDC_CLIENT_ID = CLIENT_ID; // still no secret
+  assert.equal((await go(jar, "GET", "/api/auth/status")).body.sso, false);
+  assert.equal((await go(jar, "GET", "/api/auth/oidc/start")).status, 404);
+  assert.equal(idpLog.discovery, 0, "nothing is fetched while it is off");
+});
+
+test("the button sends the browser to the sign-in service with PKCE, and never the client secret", async () => {
+  configure();
+  const jar: Jar = new Map();
+  const st = await go(jar, "GET", "/api/auth/status");
+  assert.equal(st.body.sso, true);
+  assert.doesNotMatch(JSON.stringify(st.body), new RegExp(CLIENT_SECRET));
+  const s = await start(jar);
+  assert.equal(s.u.origin + s.u.pathname, `${issuer}/authorize`);
+  assert.equal(s.u.searchParams.get("client_id"), CLIENT_ID);
+  assert.equal(s.u.searchParams.get("response_type"), "code");
+  assert.equal(s.u.searchParams.get("code_challenge_method"), "S256");
+  assert.equal(s.redirectUri, `${base}/api/auth/oidc/callback`);
+  assert.deepEqual((s.u.searchParams.get("scope") ?? "").split(" ").sort(), ["email", "openid", "profile"]);
+  assert.ok(s.state.length >= 32 && s.nonce.length >= 32 && s.challenge.length >= 43);
+  assert.doesNotMatch(s.r.location, new RegExp(CLIENT_SECRET));
+  const cookie = s.r.setCookie.find((c) => c.startsWith("payroll_oidc="));
+  assert.ok(cookie, "the browser is tied to this sign-in");
+  assert.match(cookie!, /HttpOnly/i);
+  assert.match(cookie!, /SameSite=Lax/i);
+  assert.doesNotMatch(cookie!, new RegExp(CLIENT_SECRET));
+});
+
+test("a verified email that matches an existing owner gets the normal payroll_session", async () => {
+  configure();
+  const before = (await users.listUsers({ fresh: true })).length;
+  const jar: Jar = new Map();
+  const r = await sso(jar, "owner@example.com");
+  assert.equal(r.status, 303, r.text);
+  assert.equal(r.location, "/");
+  const session = r.setCookie.find((c) => c.startsWith("payroll_session="));
+  assert.ok(session, "session cookie set");
+  assert.match(session!, /HttpOnly/i);
+  assert.ok(!jar.has("payroll_oidc"), "the one-time cookie is cleared");
+  const me = await signedIn(jar);
+  assert.equal(me.status, 200);
+  assert.equal(me.body.username, "boss");
+  assert.equal(me.body.role, "owner");
+  assert.ok(me.body.lastLoginAt, "last sign-in is recorded");
+  // The client authenticated with its secret in the Authorization header, and sent the PKCE verifier.
+  assert.match(idpLog.lastAuth, /^Basic /);
+  assert.match(idpLog.lastBody, /code_verifier=/);
+  assert.doesNotMatch(idpLog.lastBody, /client_secret/);
+  assert.equal((await users.listUsers({ fresh: true })).length, before, "no account is ever created");
+  const rows = await auditRows("auth.login");
+  assert.ok(rows.some((e) => e.target.startsWith("user:") && /single sign-on/.test(e.detail) && /boss/.test(e.userName)), JSON.stringify(rows.slice(0, 3)));
+});
+
+test("an administrator whose username is their email is matched too; a manager as well", async () => {
+  configure();
+  const a: Jar = new Map();
+  assert.equal((await sso(a, "Ana@Example.COM")).location, "/");
+  assert.equal((await signedIn(a)).body.username, "ana@example.com");
+  const m: Jar = new Map();
+  assert.equal((await sso(m, "mgr@example.com")).location, "/");
+  assert.equal((await signedIn(m)).body.role, "manager");
+});
+
+test("unknown, deactivated or ambiguous people are told to ask the owner; nobody is created", async () => {
+  configure();
+  const before = (await users.listUsers({ fresh: true })).map((u) => u.id).sort();
+  for (const email of ["stranger@example.com", "gone@example.com", "twin@example.com", ""]) {
+    const jar: Jar = new Map();
+    const r = await sso(jar, email);
+    assert.equal(r.status, 303, email);
+    assert.equal(r.location, "/?sso=unknown", email);
+    assert.ok(!r.setCookie.some((c) => c.startsWith("payroll_session=")), email);
+    assert.equal((await signedIn(jar)).status, 401, email);
+  }
+  assert.deepEqual((await users.listUsers({ fresh: true })).map((u) => u.id).sort(), before);
+  assert.equal(oidc.SSO_MESSAGES.unknown, "Ask the owner to add you.");
+  const rows = await auditRows("auth.login-failed");
+  assert.ok(rows.some((e) => /single sign-on/.test(e.detail) && /stranger@example\.com/.test(e.userName)), JSON.stringify(rows.slice(0, 3)));
+});
+
+test("an email the sign-in service hasn't verified is refused", async () => {
+  configure();
+  for (const claims of [{ email_verified: false }, { email_verified: undefined }, { email_verified: "true" }]) {
+    const jar: Jar = new Map();
+    const r = await sso(jar, "owner@example.com", { claims });
+    assert.equal(r.location, "/?sso=unverified", JSON.stringify(claims));
+    assert.equal((await signedIn(jar)).status, 401);
+  }
+});
+
+test("a forged, replayed or mismatched answer never signs anyone in", async () => {
+  configure();
+  const now = Math.floor(Date.now() / 1000);
+  const bad: [string, Parameters<typeof sso>[2]][] = [
+    ["signed by someone else", { idToken: (c) => signJwt(c, other.privateKey) }],
+    ["no signature (alg none)", { idToken: (c) => `${b64({ alg: "none", typ: "JWT" })}.${b64(c)}.` }],
+    ["HMAC with the public key", { idToken: (c) => `${b64({ alg: "HS256", kid: KID })}.${b64(c)}.${randomBytes(32).toString("base64url")}` }],
+    ["for another app", { claims: { aud: "someone-else" } }],
+    ["from another issuer", { claims: { iss: "https://evil.example.com" } }],
+    ["expired", { claims: { exp: now - 600, iat: now - 900 } }],
+    ["wrong nonce", { claims: { nonce: "not-the-one-we-sent" } }],
+  ];
+  for (const [what, tweak] of bad) {
+    const jar: Jar = new Map();
+    const r = await sso(jar, "owner@example.com", tweak);
+    assert.equal(r.status, 303, what);
+    assert.equal(r.location, "/?sso=failed", what);
+    assert.equal((await signedIn(jar)).status, 401, what);
+  }
+
+  // The state must be the one this browser was given, and works once.
+  const jar: Jar = new Map();
+  const s = await start(jar);
+  const tokenCalls = idpLog.token;
+  const stranger: Jar = new Map(); // another browser holding the same link (login CSRF)
+  assert.equal((await go(stranger, "GET", `/api/auth/oidc/callback?code=abc&state=${encodeURIComponent(s.state)}`)).location, "/?sso=failed");
+  assert.equal((await go(jar, "GET", "/api/auth/oidc/callback?code=abc&state=made-up")).location, "/?sso=failed");
+  assert.equal(idpLog.token, tokenCalls, "the code is never redeemed for a bad state");
+  const again: Jar = new Map();
+  const ok = await sso(again, "owner@example.com");
+  assert.equal(ok.location, "/");
+  const replay = await go(again, "GET", `/api/auth/oidc/callback?code=whatever&state=${encodeURIComponent(ok.start.state)}`);
+  assert.equal(replay.location, "/?sso=failed", "a used state is gone");
+
+  // The person pressed Cancel at the sign-in service.
+  const c: Jar = new Map();
+  const cs = await start(c);
+  assert.equal((await go(c, "GET", `/api/auth/oidc/callback?error=access_denied&state=${encodeURIComponent(cs.state)}`)).location, "/?sso=cancelled");
+});
+
+test("when the sign-in service is down the person is told so (no error page), and passwords still work", async () => {
+  configure();
+  idpDown = true;
+  try {
+    const jar: Jar = new Map();
+    const r = await go(jar, "GET", "/api/auth/oidc/start");
+    assert.equal(r.status, 303);
+    assert.equal(r.location, "/?sso=unavailable");
+    assert.match(oidc.SSO_MESSAGES.unavailable, /unavailable right now/i);
+    const pw = await go(jar, "POST", "/api/auth/login", { username: "boss", password: "owner password" });
+    assert.equal(pw.status, 200, pw.text);
+    assert.equal((await signedIn(jar)).body.username, "boss");
+  } finally {
+    idpDown = false;
+  }
+  // …and it works again by itself once the service is back.
+  const jar: Jar = new Map();
+  assert.equal((await sso(jar, "owner@example.com")).location, "/");
+});
+
+test("two-factor sign-in is still asked for after single sign-on", async () => {
+  configure();
+  const coder = (await users.findUserByName("coder"))!;
+  const { secret } = await twofactor.beginEnrollment(coder.id);
+  await twofactor.confirmEnrollment(coder.id, twofactor.totp(secret));
+
+  const jar: Jar = new Map();
+  const r = await sso(jar, "coder@example.com");
+  assert.equal(r.status, 303);
+  assert.equal(r.location, "/?sso=2fa");
+  assert.ok(!r.setCookie.some((c) => c.startsWith("payroll_session=")), "no session before the code");
+  assert.equal((await signedIn(jar)).status, 401);
+
+  const pending = await go(jar, "POST", "/api/auth/oidc/pending");
+  assert.equal(pending.status, 200, pending.text);
+  assert.equal(pending.body.twoFactor, "verify");
+  assert.equal(pending.body.method, "app");
+  assert.ok(pending.body.ticket);
+  assert.equal((await go(jar, "POST", "/api/auth/oidc/pending")).status, 404, "handed over once");
+
+  assert.equal((await go(jar, "POST", "/api/auth/2fa/login/verify", { ticket: pending.body.ticket, code: "000000" })).status, 401);
+  assert.equal((await signedIn(jar)).status, 401);
+  // A code can't be used twice, so take the next step's code.
+  const code = twofactor.totp(secret, Date.now() + 30_000);
+  const v = await go(jar, "POST", "/api/auth/2fa/login/verify", { ticket: pending.body.ticket, code });
+  assert.equal(v.status, 200, v.text);
+  assert.equal((await signedIn(jar)).body.username, "coder");
+
+  // "Required for owners and administrators" also holds: an admin without it must set it up first.
+  await twofactor.savePolicy({ requireForAdmins: true });
+  try {
+    const a: Jar = new Map();
+    assert.equal((await sso(a, "ana@example.com")).location, "/?sso=2fa");
+    assert.equal((await signedIn(a)).status, 401);
+    assert.equal((await go(a, "POST", "/api/auth/oidc/pending")).body.twoFactor, "setup");
+  } finally {
+    await twofactor.savePolicy({ requireForAdmins: false });
+  }
+});
+
+test("the kiosk hostname has no single sign-on routes", async () => {
+  configure();
+  const raw = (p: string, method = "GET") => new Promise<{ status: number; body: string }>((resolve, reject) => {
+    const q = http.request({ host: "127.0.0.1", port, path: p, method, headers: { Host: "clock.example.com", "X-Requested-With": "payroll" } }, (res) => {
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", (c) => (body += c));
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+    });
+    q.on("error", reject);
+    q.end();
+  });
+  process.env.KIOSK_HOST = "clock.example.com";
+  try {
+    const discovery = idpLog.discovery;
+    for (const [p, m] of [["/api/auth/oidc/start", "GET"], ["/api/auth/oidc/callback?code=x&state=y", "GET"], ["/api/auth/oidc/pending", "POST"]] as const) {
+      const r = await raw(p, m);
+      assert.equal(r.status, 404, p);
+      assert.doesNotMatch(r.body, /sso|authorize/i, p);
+    }
+    assert.equal(idpLog.discovery, discovery);
+    assert.equal((await raw("/api/health")).status, 200, "the kiosk itself still answers there");
+  } finally {
+    delete process.env.KIOSK_HOST;
+  }
+});
+
+test("the employee portal is unchanged: its own sign-in, no single sign-on, and an admin session means nothing there", async () => {
+  configure();
+  const jar: Jar = new Map();
+  assert.equal((await sso(jar, "owner@example.com")).location, "/");
+  const me = await go(jar, "GET", "/api/portal/me");
+  assert.equal(me.status, 401, "the admin session is not a portal session");
+  const sites = await go(new Map(), "GET", "/api/portal/sites");
+  assert.equal(sites.status, 200);
+  assert.doesNotMatch(JSON.stringify(sites.body), /sso|oidc/i);
+  const none = await go(new Map(), "GET", "/api/portal/oidc/start");
+  assert.equal(none.status, 401, "nothing there but the portal's own sign-in check");
+  assert.equal(none.location, "");
+  const login = await go(new Map(), "POST", "/api/portal/login", { siteId: "main", name: "Nobody", pin: "0000" });
+  assert.ok([400, 401, 403, 404, 429].includes(login.status), `portal sign-in still answers by itself (${login.status})`);
+});
+
+test("password sign-in is untouched while single sign-on is on", async () => {
+  configure();
+  const jar: Jar = new Map();
+  assert.equal((await go(jar, "POST", "/api/auth/login", { username: "mgr", password: "wrong" })).status, 401);
+  assert.equal((await go(jar, "POST", "/api/auth/login", { username: "mgr", password: "manager password" })).status, 200);
+  assert.equal((await signedIn(jar)).body.username, "mgr");
+});
+
+test("an issuer that isn't https (or this machine) is refused, so the secret never goes over plain http", async () => {
+  process.env.OIDC_ISSUER = "http://id.example.com";
+  process.env.OIDC_CLIENT_ID = CLIENT_ID;
+  process.env.OIDC_CLIENT_SECRET = CLIENT_SECRET;
+  oidc.resetOidcForTests();
+  try {
+    assert.equal((await go(new Map(), "GET", "/api/auth/status")).body.sso, false);
+    assert.equal((await go(new Map(), "GET", "/api/auth/oidc/start")).status, 404);
+  } finally {
+    configure();
+  }
+});

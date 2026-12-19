@@ -13,6 +13,7 @@ import { loginTargetId,
 } from "./users";
 import { verifyHash } from "./passwords";
 import { loginStep } from "./twofactor";
+import { oidcEnabled, registerOidcRoutes } from "./oidc";
 
 type Handler = (req: Request, res: Response) => Promise<unknown>;
 const h = (fn: Handler) => (req: Request, res: Response, next: NextFunction) => { fn(req, res).catch(next); };
@@ -61,7 +62,8 @@ export function registerAuthRoutes(app: Express) {
     // error (host names, paths) are for signed-in users.
     const st = dbStatus();
     const db = user ? st : { connected: st.connected, error: st.connected ? null : "The app can't reach its database right now. An administrator can check the server." };
-    res.json({ setupRequired: await setupRequired().catch(() => false), authenticated: !!user, appName, db, user: user ? toPublic(user) : null });
+    // `sso`: whether the sign-in page shows "Sign in with a passkey" (single sign-on is set up on the server).
+    res.json({ setupRequired: await setupRequired().catch(() => false), authenticated: !!user, appName, db, user: user ? toPublic(user) : null, sso: oidcEnabled() });
   }));
 
   app.post("/api/auth/login", h(async (req, res) => {
@@ -92,6 +94,9 @@ export function registerAuthRoutes(app: Express) {
     audit({ ...actorOf(req, res, r.user), action: "auth.login", target: `user:${r.user.id}`, detail: r.user.twoFactor?.enabled ? "two-factor (remembered device)" : undefined });
     res.json({ user: toPublic(r.user), expiresAt });
   }));
+
+  // Single sign-on: /api/auth/oidc/* (does nothing unless OIDC_ISSUER, OIDC_CLIENT_ID and OIDC_CLIENT_SECRET are set).
+  registerOidcRoutes(app);
 
   app.post("/api/auth/setup", h(async (req, res) => {
     const ip = req.ip ?? "unknown";
