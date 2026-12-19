@@ -21,8 +21,12 @@ export function exportPayload(settings: { key: string; value: string }[], timesh
   return { app: "payroll-admin", version: 2, exportedAt: new Date().toISOString(), settings, timesheets, punches };
 }
 
-/** Settings that never go into a backup export (offsite credentials and status). */
-export const NEVER_BACKED_UP = (key: string) => key.startsWith("offsite:");
+/**
+ * Settings that never go into a backup export, and that a restore leaves as they
+ * are now: offsite credentials and status, and the admin API access keys
+ * (server/adminApi.ts), so restoring an old backup can't bring back a removed key.
+ */
+export const NEVER_BACKED_UP = (key: string) => key.startsWith("offsite:") || key.startsWith("integration:");
 
 type BackupHook = (files: BackupFile[], reason: "auto" | "manual") => Promise<void> | void;
 const hooks: BackupHook[] = [];

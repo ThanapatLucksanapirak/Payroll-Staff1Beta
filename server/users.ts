@@ -344,11 +344,12 @@ export async function createUser(actor: Actor, raw: CreateUserInput, opts: { onl
   });
 }
 
-export async function updateUser(actor: Actor, id: string, raw: UpdateUserInput): Promise<{ before: UserRecord; after: UserRecord }> {
+export async function updateUser(actor: Actor, id: string, raw: UpdateUserInput, opts: { /** Runs on the account as it is right now, before anything changes; throw to refuse. */ check?: (current: UserRecord) => void } = {}): Promise<{ before: UserRecord; after: UserRecord }> {
   const patch = updateUserSchema.parse(raw);
   return mutate((users) => {
     const u = users.find((x) => x.id === id);
     if (!u) throw new UserError("That user no longer exists.", 404);
+    opts.check?.(u);
     const before = { ...u, siteIds: [...u.siteIds] };
     assertCanManage(actor, u);
     if (actor && patch.role === "owner" && u.role !== "owner" && actor.role !== "owner") throw new UserError("Only an owner can make someone an owner.", 403);

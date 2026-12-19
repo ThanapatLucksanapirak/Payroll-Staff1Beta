@@ -19,6 +19,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 import { Field, Section } from "@/components/workspace/fields";
 import { SiteDot } from "@/components/AppShell";
 import { RolePermissionsPanel } from "@/components/settings/RolePermissions";
+import { AccessKeysPanel } from "@/components/settings/AccessKeys";
 
 const MIN = 8;
 const KEY = ["/api/users"];
@@ -143,6 +144,7 @@ export function UsersSettings() {
         )}
       </Section>
       <RolePermissionsPanel />
+      {me.role === "owner" && <AccessKeysPanel />}
       <UserDialog
         user={editing === "new" ? null : editing}
         open={editing !== null}

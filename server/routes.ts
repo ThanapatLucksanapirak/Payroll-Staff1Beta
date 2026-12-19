@@ -19,6 +19,7 @@ import { authorize, csrfGuard } from "./access";
 import { AUDIT_PREFIX, actorOf, audit as auditEntry, auditTrail } from "./audit";
 import { registerAuthRoutes } from "./authRoutes";
 import { OIDC_PUBLIC } from "./oidc";
+import { registerAdminApi, registerAdminApiKeyRoutes } from "./adminApi";
 import { registerUpdateRoutes } from "./updates";
 import { registerAboutRoutes } from "./about";
 import { USERS_KEY, canAccessSite, toPublic } from "./users";
@@ -293,6 +294,8 @@ export function registerRoutes(app: Express) {
   registerAndroidRoutes(app); // /.well-known/assetlinks.json for the Android Time Clock app
   // Never cache API responses (payroll data) in browsers or at the Cloudflare edge.
   app.use("/api", (_req, res, next) => { res.setHeader("Cache-Control", "no-store"); next(); });
+  // /api/admin/v1/*: the owner's dashboard manages users with its own access key, private network only, never the admin session
+  registerAdminApi(app);
   // /api/kiosk/*: device-token auth (a custom header, so not exposed to CSRF), never the admin session
   registerKioskRoutes(app);
   registerPortalRoutes(app); // /api/portal/*: employee self-service with its own cookie and guard, never the admin session
@@ -317,6 +320,7 @@ export function registerRoutes(app: Express) {
 
   // ── Sign-in, users, activity log ────────────────────────────────────────────
   registerAuthRoutes(app);
+  registerAdminApiKeyRoutes(app); // Settings → Users → Access keys (owner only)
   registerUpdateRoutes(app); // "Update now" (admin only: not in the access policy)
   registerAboutRoutes(app); // Settings → About: installed version and history (admin only)
 

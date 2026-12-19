@@ -31,7 +31,9 @@ Services (deploy/systemd/):
 
 payroll.env keys: NODE_ENV=production, HOST=127.0.0.1 (0.0.0.0 if LAN access chosen), PORT=5000, DATA_DIR=/var/lib/payroll,
 TRUST_PROXY=loopback, KIOSK_HOST=, APP_HOST=, REPO_URL=, BRANCH=main, AUTO_UPDATE=1, SETUP_CODE=(only during install),
-ANDROID_CERT_SHA256=, ANDROID_APP_PACKAGE= (optional; `payroll android`)
+ANDROID_CERT_SHA256=, ANDROID_APP_PACKAGE= (optional; `payroll android`),
+OIDC_ISSUER=, OIDC_CLIENT_ID=, OIDC_CLIENT_SECRET=, OIDC_REDIRECT_URI= (optional; single sign-on, off unless the first three are set),
+ADMIN_API_ALLOW= (optional; who may call /api/admin/v1, default the Tailscale ranges). See docs/features/sso.md.
 
 App interfaces:
 - GET http://127.0.0.1:$PORT/api/health -> 200 {"ok":true,...}

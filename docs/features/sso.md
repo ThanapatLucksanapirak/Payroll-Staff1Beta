@@ -1,0 +1,107 @@
+# Sign in with a passkey (single sign-on) and dashboard access keys
+
+Two optional things for owners who run a sign-in service (for example Pocket ID)
+and a dashboard on their private network. Both are **off until you set them up**,
+and neither changes how anyone signs in today.
+
+## Sign in with a passkey
+
+The admin sign-in page gets a second button, **Sign in with a passkey**, under
+the usual username and password. Pressing it sends you to your sign-in service;
+when you come back you are signed in here.
+
+- **Who can use it:** only people who already have an account in Settings →
+  Users. They are matched by email: the account's *notification email*, or a
+  *username that is an email*. Exactly one active account must match.
+- **Everyone else** is sent back with "Ask the owner to add you." Signing in
+  never creates an account.
+- **Two-factor sign-in still applies.** If your account uses a code, you are
+  asked for it after the passkey. If two-factor is required for owners and
+  administrators and you haven't set it up, you set it up then.
+- **Passwords keep working.** If the sign-in service is down, the page says so
+  and you use your password.
+- **Not on the time clock or the employee page.** The kiosk hostname has no
+  single sign-on at all, and My shifts & pay (`/me`) still uses name and PIN.
+
+### Turning it on
+
+Register this app at the sign-in service as an OpenID Connect client with the
+redirect address `https://<your address>/api/auth/oidc/callback`, then add to
+`/etc/payroll/payroll.env` and run `sudo payroll restart`:
+
+```
+OIDC_ISSUER=https://id.example.com
+OIDC_CLIENT_ID=...
+OIDC_CLIENT_SECRET=...
+# Optional. Default: https://<APP_HOST>/api/auth/oidc/callback
+OIDC_REDIRECT_URI=https://payroll.example.com/api/auth/oidc/callback
+```
+
+Remove the three lines (and restart) to turn it off; the button goes away.
+
+Good to know:
+
+- The server itself must be able to reach the sign-in service (it fetches the
+  service's description and keys, and swaps the sign-in code for a token).
+- The issuer must be `https://`. The client secret is only ever sent from the
+  server to the sign-in service, never to a browser, and is never logged.
+- The service must say the email is verified (`email_verified: true`).
+- Because the match is by email, don't let people change their own email at the
+  sign-in service unless you trust everyone who has an account there.
+- Each sign-in, and each refusal, is in Settings → Activity ("single sign-on").
+
+## Access keys for your dashboard (Admin API v1)
+
+Settings → Users → **Access keys** (owners only) makes a key your dashboard can
+use to list, add, change and switch off the users of this app.
+
+- The key is shown **once**. The app keeps only a salted hash of it.
+- **Private network only.** A key is accepted from Tailscale addresses
+  (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) and refused for anything that came
+  through the Cloudflare tunnel or asked for the public hostname. Set
+  `ADMIN_API_ALLOW` (comma-separated addresses or ranges) to change the list.
+- **Limits:** 60 calls a minute per key. 10 wrong tries in 15 minutes lock the
+  key until an owner unlocks or replaces it; owners with a notification email
+  are emailed (when Settings → Email is set up) and it is in Activity.
+- **It can't touch owners:** the owner role can't be given, changed or switched
+  off with a key.
+- **No delete.** Someone who leaves is switched off: they are signed out
+  everywhere and can't sign in, and their history stays.
+- Everything a key changes is in Settings → Activity as "Mission Control on
+  behalf of <email>".
+- Keys are never in backups, and restoring a backup leaves today's keys as they
+  are.
+- Employees (time clock, PINs) are not part of this API.
+
+### The API
+
+Base path `/api/admin/v1`. Send `Authorization: Bearer <key>` and
+`X-Acting-User: <email of the person using the dashboard>` on every call.
+
+| Method | Path | Body | Answer |
+|---|---|---|---|
+| GET | `/roles` | | `{"roles":[{"id","name","grantable"}]}` |
+| GET | `/users` | | `{"users":[User]}` |
+| GET | `/users/{id}` | | `User` |
+| POST | `/users` | `{"email","name","role"}` | `201 User`, `409` if the email is taken |
+| PATCH | `/users/{id}` | `{"name"?,"role"?,"active"?}` | `User` |
+
+`User = {"id","email","name","role","active","createdAt","lastSeenAt"}`.
+Errors are `{"error":{"code","message"}}` with 400, 401, 403, 404, 409 or 429.
+
+A person added this way gets a long random password nobody knows: they sign in
+with a passkey (their email is the match), or an owner sets a password for them
+in Settings → Users. Managers and viewers added this way see **all locations**
+until an owner limits them in the app.
+
+### Reaching it
+
+By default the app listens on `127.0.0.1` only, so the dashboard can't reach it
+until you publish the port on the private network, for example on the server:
+
+```
+sudo tailscale serve --bg --https=8443 http://127.0.0.1:5050
+```
+
+(The dashboard then uses `https://<server>.<tailnet>.ts.net:8443`.) Don't add
+the admin API to the Cloudflare tunnel; it would be refused there anyway.

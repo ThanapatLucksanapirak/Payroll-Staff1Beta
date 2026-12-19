@@ -486,6 +486,6 @@ test("sign-in status: an anonymous visitor can't tell which accounts exist", asy
   assert.equal((await A("POST", "/api/users", { username: "admin", displayName: "Old admin", password: "old-shared-pass-1", role: "admin" })).status, 200);
   const anon = await call("GET", "/api/auth/status", undefined, CSRF);
   assert.equal(anon.status, 200);
-  assert.deepEqual(Object.keys(anon.body).sort(), ["appName", "authenticated", "db", "setupRequired", "user"]);
+  assert.deepEqual(Object.keys(anon.body).sort(), ["appName", "authenticated", "db", "setupRequired", "sso", "user"]); // sso: only whether the passkey button shows
   assert.equal(anon.body.user, null);
 });
