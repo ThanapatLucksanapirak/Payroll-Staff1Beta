@@ -14,7 +14,8 @@ when you come back you are signed in here.
   Users. They are matched by email: the account's *notification email*, or a
   *username that is an email*. Exactly one active account must match.
 - **Everyone else** is sent back with "Ask the owner to add you." Signing in
-  never creates an account.
+  never creates an account, unless the owner turns on "Adding people
+  automatically" (below).
 - **Two-factor sign-in still applies.** If your account uses a code, you are
   asked for it after the passkey. If two-factor is required for owners and
   administrators and you haven't set it up, you set it up then.
@@ -48,6 +49,49 @@ OIDC_TRUSTED_MFA=true
 ```
 
 Remove the three lines (and restart) to turn it off; the button goes away.
+
+### Adding people automatically
+
+By default a passkey only signs in people who already have an account here.
+To let the sign-in service decide who gets in, add one line to
+`/etc/payroll/payroll.env` and run `sudo payroll restart`:
+
+```
+OIDC_AUTO_CREATE=true
+# optional; the sign-in service group whose members are added as Administrator. Default: owners
+OIDC_ADMIN_GROUP=owners
+```
+
+- **Who gets in is decided at the sign-in service**: there you choose which
+  groups may use the Payroll client. Anyone it lets through who has no account
+  here gets one on their first passkey sign-in.
+- **New accounts are Viewers**: the lowest role. A Viewer can look and can
+  change nothing. With the default settings a Viewer sees pay rates, totals and
+  reports for every location; untick that under Settings → Users → Roles if
+  new people should not see pay.
+- **Members of the owners group** at the sign-in service are added as
+  Administrator. Nobody is ever added as Owner; an owner makes someone an
+  owner under Settings → Users.
+- **Accounts that exist are never changed.** Signing in does not raise or lower
+  anyone's role, whatever groups they are in.
+- **Afterwards** set the person's role and locations under Settings → Users.
+- The sign-in name comes from the sign-in service's username (a number is
+  added if it is taken), the display name from their name, and the
+  notification email from their verified email.
+- The account remembers the person at the sign-in service, so a later change
+  of email there does not make a second account.
+- **An account you switched off stays off**, and no new account is made for
+  that person or that email. Two accounts with the same email still match
+  nobody. An email the sign-in service has not verified is refused.
+- The new account has a random password nobody knows. With password sign-in
+  on, an owner sets one under Settings → Users if the person needs it. The few
+  actions that ask for the Payroll password again need one too.
+- Every new account is written to Settings → Activity as "added on first
+  passkey sign-in".
+- Default is off: without the line, or with any other value, nothing changes.
+- To remove someone, switch their account off here (or delete it **and** take
+  them out of the group at the sign-in service; a deleted account is made
+  again on their next sign-in while they are still allowed in).
 
 ### Passkey only: switching username and password off
 

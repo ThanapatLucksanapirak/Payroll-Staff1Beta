@@ -23,6 +23,8 @@ delete process.env.OIDC_CLIENT_SECRET;
 delete process.env.OIDC_REDIRECT_URI;
 delete process.env.PAYROLL_PASSWORD_LOGIN;
 delete process.env.OIDC_TRUSTED_MFA;
+delete process.env.OIDC_AUTO_CREATE;
+delete process.env.OIDC_ADMIN_GROUP;
 
 const CLIENT_ID = "payroll-client";
 const CLIENT_SECRET = "s3cr3t-value-never-shown";
@@ -51,6 +53,9 @@ interface Grant { claims: Record<string, unknown>; challenge: string; redirectUr
 const grants = new Map<string, Grant>();
 const idpLog = { discovery: 0, token: 0, lastAuth: "", lastBody: "" };
 let idpDown = false;
+/** What the userinfo address answers for a subject; null = the address answers 404 (as before these tests). */
+let userinfo: ((sub: string) => Record<string, unknown>) | null = null;
+const tokenSubs = new Map<string, string>();
 
 function startIdp(): Promise<void> {
   idp = http.createServer((req, res) => {
@@ -65,6 +70,10 @@ function startIdp(): Promise<void> {
       });
     }
     if (url.pathname === "/jwks") return json(200, { keys: [{ ...publicKey.export({ format: "jwk" }), kid: KID, use: "sig", alg: "RS256" }] });
+    if (url.pathname === "/userinfo" && userinfo) {
+      const sub = tokenSubs.get(String(req.headers.authorization ?? "").replace(/^Bearer /, ""));
+      return sub ? json(200, userinfo(sub)) : json(401, { error: "invalid_token" });
+    }
     if (url.pathname === "/api/oidc/token" && req.method === "POST") {
       let body = "";
       req.on("data", (c) => (body += c));
@@ -80,7 +89,9 @@ function startIdp(): Promise<void> {
         if (!g || p.get("grant_type") !== "authorization_code" || p.get("redirect_uri") !== g.redirectUri) return json(400, { error: "invalid_grant" });
         const verifier = p.get("code_verifier") ?? "";
         if (createHash("sha256").update(verifier).digest("base64url") !== g.challenge) return json(400, { error: "invalid_grant", error_description: "PKCE" });
-        json(200, { access_token: "at-" + randomBytes(6).toString("hex"), token_type: "Bearer", expires_in: 3600, id_token: g.idToken ?? signJwt(g.claims) });
+        const at = "at-" + randomBytes(6).toString("hex");
+        tokenSubs.set(at, String(g.claims.sub ?? ""));
+        json(200, { access_token: at, token_type: "Bearer", expires_in: 3600, id_token: g.idToken ?? signJwt(g.claims) });
       });
       return;
     }
@@ -652,4 +663,187 @@ test("PAYROLL_PASSWORD_LOGIN=off: the time clock and the employee page answer ex
   assert.doesNotMatch(JSON.stringify(after), OFF_LINE, "the time clock and the employee page never see the refusal");
   assert.ok([400, 401, 403, 404, 429].includes(portalLogin.status), `the employee sign-in still answers by itself (${portalLogin.status})`);
   assert.doesNotMatch(portalLogin.text, OFF_LINE);
+});
+
+// ── OIDC_AUTO_CREATE: the first passkey sign-in adds the account ─────────────
+const snapshot = async () => JSON.stringify((await users.listUsers({ fresh: true })).map((u) => [u.id, u.username, u.role, u.active, u.oidcSub ?? ""]).sort());
+/** Single sign-on set up, failed sign-in counts from earlier tests forgotten, and OIDC_AUTO_CREATE as given. */
+async function withAutoCreate<T>(fn: () => Promise<T>, value: string | null = "true"): Promise<T> {
+  configure();
+  (await import("../server/auth")).resetLoginThrottleForTests();
+  if (value === null) delete process.env.OIDC_AUTO_CREATE; else process.env.OIDC_AUTO_CREATE = value;
+  try { return await fn(); } finally { delete process.env.OIDC_AUTO_CREATE; }
+}
+const scopes = (r: { start: { u: URL } }) => (r.start.u.searchParams.get("scope") ?? "").split(" ").sort();
+
+test("OIDC_AUTO_CREATE is off unless set to true: an unknown person is refused, nobody is added, and groups are not asked for", async () => {
+  for (const value of [null, "", "false", "yes", "1"]) {
+    await withAutoCreate(async () => {
+      const before = await snapshot();
+      const jar: Jar = new Map();
+      const r = await sso(jar, "newcomer-off@example.com", { claims: { preferred_username: "newcomer", name: "New Comer", groups: ["owners"] } });
+      assert.equal(r.location, "/?sso=unknown", String(value));
+      assert.equal((await signedIn(jar)).status, 401, String(value));
+      assert.equal(await snapshot(), before, String(value));
+      assert.deepEqual(scopes(r), ["email", "openid", "profile"]);
+    }, value);
+  }
+});
+
+test("OIDC_AUTO_CREATE=true: a new person gets a Viewer account, is signed in, and it is written to the activity log", async () => {
+  await withAutoCreate(async () => {
+    const count = (await users.listUsers({ fresh: true })).length;
+    const jar: Jar = new Map();
+    const r = await sso(jar, "Heiji@Example.com", { claims: { sub: "sub-heiji", preferred_username: "Heiji_L", name: "Heiji L", groups: ["staff"] } });
+    assert.equal(r.location, "/", r.text);
+    assert.deepEqual(scopes(r), ["email", "groups", "openid", "profile"]);
+    const me = await signedIn(jar);
+    assert.equal(me.status, 200);
+    assert.equal(me.body.username, "Heiji_L");
+    assert.equal(me.body.displayName, "Heiji L");
+    assert.equal(me.body.role, "viewer");
+    assert.equal(me.body.notificationEmail, "Heiji@Example.com");
+    assert.equal(me.body.oidcSub, undefined, "the link is not sent to the browser");
+    assert.ok(Array.isArray(me.body.permissions) && !me.body.permissions.includes("timesheets.edit") && !me.body.permissions.includes("employees.manage"));
+    const all = await users.listUsers({ fresh: true });
+    assert.equal(all.length, count + 1);
+    const made = all.find((u) => u.username === "Heiji_L")!;
+    assert.equal(made.oidcSub, "sub-heiji");
+    assert.deepEqual(made.siteIds, []);
+    // A viewer can't reach the user list, and can't add anyone.
+    assert.equal((await go(jar, "GET", "/api/users")).status, 403);
+    assert.equal((await go(jar, "POST", "/api/users", { username: "sneak", password: "sneak password 1", role: "owner" })).status, 403);
+    assert.ok(!(await users.listUsers({ fresh: true })).some((u) => u.username === "sneak"));
+    // The random password is nobody's: these guesses don't work.
+    for (const pw of ["", "Heiji_L", "password"]) assert.equal((await users.authenticate("Heiji_L", pw)).ok, false);
+    const rows = await auditRows("user.create");
+    assert.ok(rows.some((e) => e.target === `user:${made.id}` && /Viewer/.test(e.detail) && /first passkey sign-in/.test(e.detail) && /Heiji@Example\.com/.test(e.detail)), JSON.stringify(rows.slice(0, 3)));
+  });
+});
+
+test("OIDC_AUTO_CREATE=true: the second sign-in uses the same account, even after the email changed at the sign-in service or with auto-create off again", async () => {
+  let before = "";
+  await withAutoCreate(async () => {
+    before = await snapshot();
+    const a: Jar = new Map();
+    assert.equal((await sso(a, "heiji@example.com", { claims: { sub: "sub-heiji", preferred_username: "Heiji_L", groups: ["staff"] } })).location, "/");
+    assert.equal((await signedIn(a)).body.username, "Heiji_L");
+    const b: Jar = new Map();
+    assert.equal((await sso(b, "heiji.new@example.com", { claims: { sub: "sub-heiji", preferred_username: "renamed", groups: ["owners"] } })).location, "/");
+    const me = await signedIn(b);
+    assert.equal(me.body.username, "Heiji_L");
+    assert.equal(me.body.role, "viewer", "joining the owners group later does not raise an account that exists");
+  });
+  const c: Jar = new Map();
+  assert.equal((await sso(c, "heiji.new@example.com", { claims: { sub: "sub-heiji" } })).location, "/");
+  assert.equal((await signedIn(c)).body.username, "Heiji_L");
+  // An unverified email is still refused for a linked account.
+  const d: Jar = new Map();
+  assert.equal((await sso(d, "heiji@example.com", { claims: { sub: "sub-heiji", email_verified: false } })).location, "/?sso=unverified");
+  assert.equal(await snapshot(), before);
+});
+
+test("OIDC_AUTO_CREATE=true: only the owners group is added as Administrator, never Owner; the group name must match exactly", async () => {
+  await withAutoCreate(async () => {
+    const jar: Jar = new Map();
+    assert.equal((await sso(jar, "partner@example.com", { claims: { sub: "sub-partner", preferred_username: "partner", name: "Part Ner", groups: ["staff", "owners"] } })).location, "/");
+    const me = await signedIn(jar);
+    assert.equal(me.body.role, "admin");
+    assert.equal((await go(jar, "GET", "/api/users")).status, 200);
+    const rows = await auditRows("user.create");
+    assert.ok(rows.some((e) => /^partner: Administrator/.test(e.detail) && /"owners" group/.test(e.detail)), JSON.stringify(rows.slice(0, 3)));
+    for (const [i, groups] of ([["Owners"], ["owners2"], "owners", { owners: true }, undefined, [["owners"]]] as unknown[]).entries()) {
+      const j: Jar = new Map();
+      assert.equal((await sso(j, `almost${i}@example.com`, { claims: { sub: `sub-almost-${i}`, preferred_username: `almost${i}`, groups } })).location, "/");
+      assert.equal((await signedIn(j)).body.role, "viewer", JSON.stringify(groups));
+    }
+    assert.ok(!(await users.listUsers({ fresh: true })).some((u) => u.role === "owner" && u.oidcSub), "a sign-in never makes an owner");
+  });
+});
+
+test("OIDC_AUTO_CREATE=true: accounts that exist keep their role whatever the groups say", async () => {
+  await withAutoCreate(async () => {
+    const before = await snapshot();
+    const m: Jar = new Map();
+    assert.equal((await sso(m, "mgr@example.com", { claims: { groups: ["owners"] } })).location, "/");
+    assert.equal((await signedIn(m)).body.role, "manager", "not raised");
+    const o: Jar = new Map();
+    assert.equal((await sso(o, "owner@example.com", { claims: { groups: [] } })).location, "/");
+    assert.equal((await signedIn(o)).body.role, "owner", "not lowered");
+    const a: Jar = new Map();
+    assert.equal((await sso(a, "ana@example.com", { claims: { groups: ["staff"] } })).location, "/");
+    assert.equal((await signedIn(a)).body.role, "admin", "not lowered");
+    assert.equal(await snapshot(), before, "nothing about existing accounts changed, and nobody was added");
+  });
+});
+
+test("OIDC_AUTO_CREATE=true: an ambiguous email, a switched-off account, no email or an unverified one add nobody", async () => {
+  await withAutoCreate(async () => {
+    const before = await snapshot();
+    for (const [email, claims, want] of [
+      ["twin@example.com", { groups: ["owners"] }, "/?sso=unknown"],
+      ["gone@example.com", { groups: ["owners"] }, "/?sso=unknown"],
+      ["", { groups: ["owners"] }, "/?sso=unknown"],
+      ["fresh@example.com", { email_verified: false, groups: ["owners"] }, "/?sso=unverified"],
+      ["not an email", { groups: ["owners"] }, "/?sso=unknown"],
+    ] as [string, Record<string, unknown>, string][]) {
+      const jar: Jar = new Map();
+      const r = await sso(jar, email, { claims });
+      assert.equal(r.location, want, email);
+      assert.equal((await signedIn(jar)).status, 401, email);
+    }
+    assert.equal(await snapshot(), before);
+    // Someone added by a sign-in and then switched off by the owner stays out, and is not added again.
+    const j: Jar = new Map();
+    assert.equal((await sso(j, "temp@example.com", { claims: { sub: "sub-temp", preferred_username: "temp" } })).location, "/");
+    const temp = (await users.listUsers({ fresh: true })).find((u) => u.oidcSub === "sub-temp")!;
+    await users.updateUser(null, temp.id, { active: false });
+    assert.equal((await signedIn(j)).status, 401, "switching the account off signs them out");
+    const count = (await users.listUsers({ fresh: true })).length;
+    for (const email of ["temp@example.com", "temp.other@example.com"]) {
+      const k: Jar = new Map();
+      assert.equal((await sso(k, email, { claims: { sub: "sub-temp", preferred_username: "temp" } })).location, "/?sso=unknown", email);
+    }
+    // The same email from a new identity at the sign-in service: still the switched-off account's email.
+    const n: Jar = new Map();
+    assert.equal((await sso(n, "temp@example.com", { claims: { sub: "sub-temp-again", preferred_username: "temp" } })).location, "/?sso=unknown");
+    assert.equal((await users.listUsers({ fresh: true })).length, count);
+  });
+});
+
+test("OIDC_AUTO_CREATE=true: sign-in names never clash, never hold an @, and never take over someone's email", async () => {
+  await withAutoCreate(async () => {
+    const names: string[] = [];
+    for (const [i, preferred] of (["boss", "BOSS", "owner@example.com", "", "@", "Zoë Müller!"] as string[]).entries()) {
+      const jar: Jar = new Map();
+      assert.equal((await sso(jar, `name${i}@example.com`, { claims: { sub: `sub-name-${i}`, preferred_username: preferred || undefined, name: "\u0007" } })).location, "/", preferred);
+      const me = (await signedIn(jar)).body;
+      names.push(me.username);
+      assert.equal(me.role, "viewer");
+      assert.equal(me.displayName, me.username, "an empty name falls back to the sign-in name");
+    }
+    assert.deepEqual(names, ["boss-2", "BOSS-3", "ownerexample.com", "name3", "name4", "ZoeMuller"]);
+    // The real owner is still found by email, alone.
+    const o: Jar = new Map();
+    assert.equal((await sso(o, "owner@example.com")).location, "/");
+    assert.equal((await signedIn(o)).body.username, "boss");
+  });
+});
+
+test("OIDC_AUTO_CREATE=true: groups and the name are read from the userinfo address when the token leaves them out", async () => {
+  await withAutoCreate(async () => {
+    userinfo = (sub) => ({ sub, email: "late@example.com", email_verified: true, preferred_username: "late", name: "Late Comer", groups: ["owners"] });
+    try {
+      const jar: Jar = new Map();
+      assert.equal((await sso(jar, "late@example.com", { claims: { sub: "sub-late" } })).location, "/");
+      const me = (await signedIn(jar)).body;
+      assert.deepEqual([me.username, me.displayName, me.role], ["late", "Late Comer", "admin"]);
+      // Userinfo that is about somebody else is ignored.
+      userinfo = () => ({ sub: "sub-somebody-else", groups: ["owners"], preferred_username: "evil" });
+      const j: Jar = new Map();
+      assert.equal((await sso(j, "late2@example.com", { claims: { sub: "sub-late2" } })).location, "/");
+      const me2 = (await signedIn(j)).body;
+      assert.deepEqual([me2.username, me2.role], ["late2", "viewer"]);
+    } finally { userinfo = null; }
+  });
 });

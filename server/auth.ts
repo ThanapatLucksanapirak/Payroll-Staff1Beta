@@ -256,6 +256,8 @@ export function clearAccountLock(userId: string) {
   attempts.delete(passwordKey({ userId }));
   attempts.delete(twoFactorKey(userId));
 }
+/** Tests only: forget every failed sign-in count. */
+export function resetLoginThrottleForTests() { attempts.clear(); pending.clear(); }
 export function recordLogin(ip: string, ok: boolean) {
   if (ok) {
     if (ip.startsWith(ACCOUNT_PREFIX)) attempts.delete(ip);

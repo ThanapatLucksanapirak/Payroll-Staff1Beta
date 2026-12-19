@@ -14,8 +14,14 @@
 //   3. The verified email must belong to exactly one active account here (its
 //      notification email, or a username that is an email). That account then
 //      gets the same payroll_session cookie as a password sign-in, or is asked
-//      for its two-factor code first. Nobody is ever created: anyone else is
-//      told "Ask the owner to add you."
+//      for its two-factor code first. Anyone else is told "Ask the owner to
+//      add you."
+//   4. Only with OIDC_AUTO_CREATE=true: someone the sign-in service let in who
+//      has no account here gets one on that first sign-in, with the lowest role
+//      (Viewer). Members of the sign-in service's owners group (OIDC_ADMIN_GROUP,
+//      default "owners") get Administrator. The account remembers the person
+//      (the token's "sub"), so later sign-ins find it even if their email
+//      changes. A sign-in never changes the role of an account that exists.
 //
 // Uses only Node's fetch and crypto. The client secret, codes and tokens are
 // never logged.
@@ -28,7 +34,7 @@ import { fetchWithTimeout } from "./http";
 import { safeEqual } from "./passwords";
 import * as settings from "./settings";
 import { loginStep } from "./twofactor";
-import { findActiveUserByEmail, markSignedIn } from "./users";
+import { type UserRecord, ROLE_LABELS, createUserFromSignIn, findActiveUserByEmail, findUsersByOidcSub, markSignedIn } from "./users";
 
 export { SSO_MESSAGES };
 
@@ -76,6 +82,17 @@ function oidcConfig(): OidcConfig | null {
 
 /** True when the sign-in service only signs people in with a passkey, so Payroll's own code is not asked again. */
 export const oidcTrustedMfa = () => (process.env.OIDC_TRUSTED_MFA ?? "").trim().toLowerCase() === "true";
+
+/**
+ * True when a first passkey sign-in adds the account (OIDC_AUTO_CREATE=true). Off unless set.
+ * Who reaches this app at all is decided at the sign-in service (which groups may use this client).
+ */
+export const oidcAutoCreate = () => (process.env.OIDC_AUTO_CREATE ?? "").trim().toLowerCase() === "true";
+/** The sign-in service group whose members are added as Administrator. Everyone else is added as Viewer. */
+const adminGroup = () => (process.env.OIDC_ADMIN_GROUP ?? "").trim() || "owners";
+/** The names in a "groups" claim; anything else is no groups. */
+const groupNames = (raw: unknown): string[] => (Array.isArray(raw) ? raw.filter((g): g is string => typeof g === "string") : []);
+const text = (raw: unknown, max: number) => (typeof raw === "string" ? raw.trim().slice(0, max) : "");
 
 /** True when the "Sign in with passkey" button should show. */
 export const oidcEnabled = () => oidcConfig() !== null;
@@ -247,7 +264,9 @@ export function registerOidcRoutes(app: Express) {
     res.clearCookie(STEP_COOKIE, cookieOpts(req));
     const url = new URL(doc.authorization_endpoint);
     for (const [k, v] of Object.entries({
-      response_type: "code", client_id: cfg.clientId, redirect_uri: uri, scope: "openid email profile",
+      response_type: "code", client_id: cfg.clientId, redirect_uri: uri,
+      // The groups are only asked for when they are used: to pick the role of a new account.
+      scope: oidcAutoCreate() ? "openid email profile groups" : "openid email profile",
       state, nonce, code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256",
     })) url.searchParams.set(k, v);
     res.setHeader("Cache-Control", "no-store");
@@ -318,12 +337,18 @@ export function registerOidcRoutes(app: Express) {
     // Email and whether the service has verified it; some services only say so at the userinfo address.
     let email = typeof claims.email === "string" ? claims.email.trim() : "";
     let verified = claims.email_verified === true;
-    if ((!email || claims.email_verified === undefined) && accessToken && doc.userinfo_endpoint) {
+    let groups: unknown = claims.groups;
+    let profile: Record<string, unknown> = claims;
+    const needEmail = !email || claims.email_verified === undefined;
+    const needGroups = oidcAutoCreate() && !Array.isArray(groups);
+    if ((needEmail || needGroups) && accessToken && doc.userinfo_endpoint) {
       try {
         const info = await getJson(doc.userinfo_endpoint, { headers: { Authorization: `Bearer ${accessToken}`, Accept: "application/json" } });
         if (info?.sub === claims.sub) {
           if (!email && typeof info.email === "string") email = info.email.trim();
-          if (typeof info.email === "string" && info.email.trim().toLowerCase() === email.toLowerCase()) verified = info.email_verified === true;
+          if (needEmail && typeof info.email === "string" && info.email.trim().toLowerCase() === email.toLowerCase()) verified = info.email_verified === true;
+          if (needGroups) groups = info.groups;
+          if (claims.preferred_username === undefined && claims.name === undefined) profile = info;
         }
       } catch { /* keep what the token said */ }
     }
@@ -335,10 +360,35 @@ export function registerOidcRoutes(app: Express) {
     };
     if (!email) return refuse("unknown", "the sign-in service gave no email");
     if (!verified) return refuse("unverified", "email not verified by the sign-in service");
-    const found = await findActiveUserByEmail(email);
-    if (!found.user) return refuse("unknown", found.reason === "ambiguous" ? "more than one account has this email" : "no active account with this email");
+    // The account this person was given on an earlier sign-in comes first; otherwise the email decides.
+    let account: UserRecord | null = null;
+    const linked = await findUsersByOidcSub(claims.sub);
+    if (linked.length > 1) return refuse("unknown", "more than one account is linked to this person");
+    if (linked.length === 1) {
+      if (!linked[0].active) return refuse("unknown", "the account linked to this person is switched off");
+      account = linked[0];
+    } else {
+      const found = await findActiveUserByEmail(email);
+      if (found.user) account = found.user;
+      else if (found.reason === "ambiguous") return refuse("unknown", "more than one account has this email");
+      else if (!oidcAutoCreate()) return refuse("unknown", "no active account with this email");
+      else {
+        const role = groupNames(groups).includes(adminGroup()) ? "admin" : "viewer";
+        const created = await createUserFromSignIn({ sub: claims.sub, email, username: text(profile.preferred_username, 200), displayName: text(profile.name, 200), role }).catch((err) => {
+          console.error(`[sso] could not add the account for a first sign-in: ${(err as Error).message}`);
+          return null;
+        });
+        // An account that is switched off already has this email (or the email is not one we can keep): nobody is added.
+        if (!created) return refuse("unknown", "no active account with this email, and one could not be added (an account that is switched off has it?)");
+        audit({
+          userId: null, userName: "Passkey sign-in", ip, action: "user.create", target: `user:${created.id}`,
+          detail: `${created.username}: ${ROLE_LABELS[created.role]}, added on first passkey sign-in (${email})${role === "admin" ? `, in the "${adminGroup()}" group` : ""}`,
+        });
+        account = created;
+      }
+    }
 
-    const user = await markSignedIn(found.user);
+    const user = await markSignedIn(account);
     // Two-factor sign-in still applies (a code, or setting it up when it is required),
     // unless the owner says the sign-in service already is the second factor
     // (OIDC_TRUSTED_MFA=true: a passkey-only service; the passkey is device + face/fingerprint).

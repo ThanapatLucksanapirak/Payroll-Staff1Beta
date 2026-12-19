@@ -4,7 +4,7 @@
 // (key "users"), so they work the same on SQLite and Supabase and travel with
 // "copy data" database switches. Every change is a read-modify-write that runs
 // under an in-process lock, so concurrent requests never lose an update.
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { db } from "./db";
 import type { DataStore } from "./db/types";
@@ -33,6 +33,12 @@ export interface UserRecord {
   twoFactor?: TwoFactorState | null;
   /** Where email notifications go (e.g. "payroll published" for accountants). Empty = no emails. */
   notificationEmail?: string;
+  /**
+   * The person at the sign-in service this account belongs to (the OpenID Connect "sub").
+   * Set on accounts that a passkey sign-in created (OIDC_AUTO_CREATE); later sign-ins find
+   * the account by it, so a changed email there does not make a second account.
+   */
+  oidcSub?: string;
 }
 
 /** Stored two-factor state. The secret never leaves the server after enrollment. */
@@ -58,7 +64,7 @@ export interface TwoFactorState {
 
 export interface EmailCodeState { hash: string; purpose: "login" | "setup"; sentAt: string; exp: number; tries: number }
 
-export type PublicUser = Omit<UserRecord, "passwordHash" | "sessionVersion" | "twoFactor"> & { twoFactorEnabled: boolean };
+export type PublicUser = Omit<UserRecord, "passwordHash" | "sessionVersion" | "twoFactor" | "oidcSub"> & { twoFactorEnabled: boolean };
 
 export const USERS_KEY = "users";
 /** The account created from a v1/Phase 1 single admin password. */
@@ -76,6 +82,7 @@ const recordSchema = z.object({
   lastLoginAt: z.string().nullable().default(null),
   sessionVersion: z.number().int().default(0),
   notificationEmail: z.string().max(200).default("").catch(""),
+  oidcSub: z.string().min(1).max(300).optional().catch(undefined),
   twoFactor: z.object({
     enabled: z.boolean().default(false),
     secret: z.string().nullable().default(null),
@@ -105,7 +112,7 @@ export class UserError extends Error {
   constructor(message: string, public status = 400) { super(message); }
 }
 
-export const toPublic = ({ passwordHash: _p, sessionVersion: _s, twoFactor, ...u }: UserRecord): PublicUser => ({ ...u, twoFactorEnabled: !!twoFactor?.enabled });
+export const toPublic = ({ passwordHash: _p, sessionVersion: _s, oidcSub: _o, twoFactor, ...u }: UserRecord): PublicUser => ({ ...u, twoFactorEnabled: !!twoFactor?.enabled });
 const sameName = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
 const activeOwners = (users: UserRecord[]) => users.filter((u) => u.role === "owner" && u.active);
 
@@ -224,6 +231,57 @@ export async function findActiveUserByEmail(email: string): Promise<{ user: User
   const matches = users.filter((u) => u.active && ((u.notificationEmail ?? "").trim().toLowerCase() === want || u.username.trim().toLowerCase() === want));
   if (matches.length === 1) return { user: matches[0] };
   return { user: null, reason: matches.length ? "ambiguous" : "none" };
+}
+
+/** Every account (active or not) linked to this person at the sign-in service. Normally none or one. */
+export async function findUsersByOidcSub(sub: string): Promise<UserRecord[]> {
+  if (!sub) return [];
+  const users = await listUsers({ fresh: true }).catch(() => listUsers());
+  return users.filter((u) => u.oidcSub === sub);
+}
+
+/** A sign-in name from what the sign-in service calls the person. Never holds "@", so it can't pose as someone's email. */
+function signInUsername(wanted: string, email: string, taken: (name: string) => boolean): string {
+  const clean = (v: string) => v.normalize("NFKD").replace(/[^A-Za-z0-9._-]+/g, "").replace(/^[._-]+/, "").slice(0, 56);
+  let base = clean(wanted) || clean(email.split("@")[0] ?? "");
+  if (base.length < 2) base = "user";
+  if (!taken(base)) return base;
+  for (let n = 2; n < 10_000; n++) if (!taken(`${base}-${n}`)) return `${base}-${n}`;
+  return `${base}-${randomUUID().slice(0, 8)}`;
+}
+
+/**
+ * Add the account for someone the sign-in service let in for the first time (OIDC_AUTO_CREATE).
+ * The caller picks the role; it is never "owner". The password is random and never shown, so the
+ * account can only be used through the sign-in service until an owner sets a password.
+ * Returns null, and adds nothing, when an account (active or not) already has this person or
+ * this email: someone the owner switched off is not let back in as a new account.
+ */
+export async function createUserFromSignIn(input: { sub: string; email: string; username: string; displayName: string; role: "viewer" | "admin" }): Promise<UserRecord | null> {
+  const email = notificationEmailSchema.parse(input.email);
+  const want = email.toLowerCase();
+  if (!input.sub || input.sub.length > 300 || !want) return null;
+  const passwordHash = await hashPassword(randomBytes(32).toString("base64url"));
+  return mutate((users) => {
+    if (users.some((u) => u.oidcSub === input.sub || (u.notificationEmail ?? "").trim().toLowerCase() === want || u.username.trim().toLowerCase() === want)) return null;
+    const username = signInUsername(input.username, email, (name) => users.some((u) => sameName(u.username, name)));
+    const user: UserRecord = {
+      id: `u_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
+      username,
+      displayName: input.displayName.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 100) || username,
+      passwordHash,
+      role: input.role,
+      siteIds: [],
+      active: true,
+      createdAt: new Date().toISOString(),
+      lastLoginAt: null,
+      sessionVersion: 0,
+      notificationEmail: email,
+      oidcSub: input.sub,
+    };
+    users.push(user);
+    return { ...user };
+  });
 }
 
 /** Record a sign-in that didn't go through authenticate (single sign-on). */
