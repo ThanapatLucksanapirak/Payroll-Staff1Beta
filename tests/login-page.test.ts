@@ -26,7 +26,7 @@ test("the passkey button says who it is for, so a manager doesn't walk into a de
   assert.equal(SSO_OWNERS_ONLY, "Owners only for now. Managers: use your username and password.");
   assert.ok(page.includes('data-testid="text-sso-owners-only">{SSO_OWNERS_ONLY}<'));
   // The shared helper line stays word for word, and comes first.
-  const helper = page.indexOf("Your Shijiri sign-in. Uses Face ID, Touch ID or your phone. Works only on the Shijiri network.");
+  const helper = page.indexOf("Your Shijiri sign-in. Uses Face ID, Touch ID or your phone.");
   assert.ok(helper > 0);
   assert.ok(page.indexOf("text-sso-owners-only") > helper);
 });

@@ -376,6 +376,28 @@ test("two-factor sign-in is still asked for after single sign-on", async () => {
   }
 });
 
+test("OIDC_TRUSTED_MFA=true: a passkey sign-in is not asked for Payroll's code again", async () => {
+  configure();
+  await twofactor.savePolicy({ requireForAdmins: true });
+  process.env.OIDC_TRUSTED_MFA = "true";
+  try {
+    // coder has an authenticator app set up (previous test); ana is an admin who has none under "required".
+    for (const email of ["coder@example.com", "ana@example.com"]) {
+      const jar: Jar = new Map();
+      const r = await sso(jar, email);
+      assert.equal(r.status, 303);
+      assert.equal(r.location, "/", email);
+      assert.equal((await signedIn(jar)).status, 200, email);
+    }
+    // Any other value keeps the second step.
+    process.env.OIDC_TRUSTED_MFA = "yes";
+    assert.equal((await sso(new Map(), "coder@example.com")).location, "/?sso=2fa");
+  } finally {
+    delete process.env.OIDC_TRUSTED_MFA;
+    await twofactor.savePolicy({ requireForAdmins: false });
+  }
+});
+
 test("the kiosk hostname has no single sign-on routes", async () => {
   configure();
   const raw = (p: string, method = "GET") => new Promise<{ status: number; body: string }>((resolve, reject) => {

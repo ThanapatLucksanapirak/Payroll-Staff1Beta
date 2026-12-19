@@ -74,6 +74,9 @@ function oidcConfig(): OidcConfig | null {
   return { issuer, clientId, clientSecret };
 }
 
+/** True when the sign-in service only signs people in with a passkey, so Payroll's own code is not asked again. */
+export const oidcTrustedMfa = () => (process.env.OIDC_TRUSTED_MFA ?? "").trim().toLowerCase() === "true";
+
 /** True when the "Sign in with passkey" button should show. */
 export const oidcEnabled = () => oidcConfig() !== null;
 
@@ -324,8 +327,10 @@ export function registerOidcRoutes(app: Express) {
     if (!found.user) return refuse("unknown", found.reason === "ambiguous" ? "more than one account has this email" : "no active account with this email");
 
     const user = await markSignedIn(found.user);
-    // Two-factor sign-in still applies (a code, or setting it up when it is required).
-    const step = await loginStep(req, user, true);
+    // Two-factor sign-in still applies (a code, or setting it up when it is required),
+    // unless the owner says the sign-in service already is the second factor
+    // (OIDC_TRUSTED_MFA=true: a passkey-only service; the passkey is device + face/fingerprint).
+    const step = oidcTrustedMfa() ? null : await loginStep(req, user, true);
     if (step) {
       res.cookie(STEP_COOKIE, Buffer.from(JSON.stringify(step)).toString("base64url"), { ...cookieOpts(req), maxAge: STATE_MS });
       return back(res, "2fa");

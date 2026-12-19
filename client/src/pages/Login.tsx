@@ -198,7 +198,7 @@ export function LoginPage({ appName, setupRequired, sso = false, dbError, onDone
                 </>
               ) : (
                 <>
-                  <p className="mt-[7px] text-[12.5px] leading-[18px] text-muted-foreground">Your Shijiri sign-in. Uses Face ID, Touch ID or your phone. Works only on the Shijiri network.</p>
+                  <p className="mt-[7px] text-[12.5px] leading-[18px] text-muted-foreground">Your Shijiri sign-in. Uses Face ID, Touch ID or your phone.</p>
                   <p className="mt-[3px] text-[12.5px] leading-[18px] text-muted-foreground" data-testid="text-sso-owners-only">{SSO_OWNERS_ONLY}</p>
                 </>
               )}

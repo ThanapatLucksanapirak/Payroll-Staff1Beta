@@ -32,8 +32,8 @@ function fakeWindow() {
 }
 
 test("the words name Tailscale and the other way in", () => {
-  assert.equal(SSO_NEEDS_TAILSCALE, "Connect this device to Tailscale to use passkey sign-in, or use your password instead.");
-  assert.equal(SSO_TRY_AGAIN, "Tailscale is on? Tap the button again.");
+  assert.equal(SSO_NEEDS_TAILSCALE, "Passkey sign-in isn't answering right now. Try again, or use your password instead.");
+  assert.equal(SSO_TRY_AGAIN, "Tap the button to try again.");
 });
 
 test("the wait is long enough for Tailscale to wake up and short enough that nobody sits on a blank page", () => {
@@ -88,5 +88,5 @@ test("the sign-in page uses it: the note replaces the helper line, and only the 
   assert.match(page, /data-testid="text-sso-unreachable"/);
   assert.match(page, /role="alert"[^>]*data-testid="text-sso-unreachable"/);
   // The helper line stays word for word (the same words in every Shijiri app).
-  assert.ok(page.includes("Your Shijiri sign-in. Uses Face ID, Touch ID or your phone. Works only on the Shijiri network."));
+  assert.ok(page.includes("Your Shijiri sign-in. Uses Face ID, Touch ID or your phone."));
 });

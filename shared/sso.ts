@@ -27,15 +27,15 @@ export const ssoMessage = (code: string | null | undefined): string =>
  */
 export const SSO_OWNERS_ONLY = "Owners only for now. Managers: use your username and password.";
 
-// ── Off Tailscale ────────────────────────────────────────────────────────────
-// The sign-in service lives on Tailscale only. Off it, the browser would wait
+// ── Sign-in service not answering ────────────────────────────────────────────
+// The sign-in service is public now (it used to be Tailscale only). If it does not answer, the browser would wait
 // on the sign-in page for a minute and then show its own "can't open the page"
 // error. So the page waits a few seconds, stops the page that never came, and
 // says what to do. A sign-in service that answers does so in under a second.
 export const SSO_REACH_WAIT_MS = 6000;
-export const SSO_NEEDS_TAILSCALE = "Connect this device to Tailscale to use passkey sign-in, or use your password instead.";
+export const SSO_NEEDS_TAILSCALE = "Passkey sign-in isn't answering right now. Try again, or use your password instead.";
 /** Under that note: the wait can be wrong on a slow connection, so the next tap is never cut short. */
-export const SSO_TRY_AGAIN = "Tailscale is on? Tap the button again.";
+export const SSO_TRY_AGAIN = "Tap the button to try again.";
 
 /** The few things of the browser window this needs (so it can be tested without a browser). */
 export type ReachWindow = {
