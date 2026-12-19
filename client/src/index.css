@@ -234,6 +234,7 @@ input::-webkit-date-and-time-value { text-align: left; margin: 0; }
 
 /* Keyboard focus has to be easy to see (WCAG 1.4.11: 3:1 against the page). Controls carry a soft
    halo (`focus-visible:ring-[3px] ring-ring/35`), which alone is about 1.6:1. Every control with
-   that halo also gets a solid 2px outline in the full ring colour, set 2px off the control. It
-   comes after the utilities, so it wins over their `outline-none`. */
-[class*="focus-visible:ring-ring/"]:focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 2px; }
+   that halo also gets a solid 2px outline in the full ring colour, set 2px off the control.
+   `:root` in front makes it win over the `focus-visible:outline-none` utility, which Tailwind
+   writes at the very end of the stylesheet. */
+:root [class*="focus-visible:ring-ring/"]:focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 2px; }
