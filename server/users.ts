@@ -113,6 +113,12 @@ export class UserError extends Error {
 }
 
 export const toPublic = ({ passwordHash: _p, sessionVersion: _s, oidcSub: _o, twoFactor, ...u }: UserRecord): PublicUser => ({ ...u, twoFactorEnabled: !!twoFactor?.enabled });
+/**
+ * For Settings → Users only: the account, plus whether it is linked to a person at the sign-in
+ * service. Only yes or no leaves the server, never who.
+ */
+export type ManagedUser = PublicUser & { passkeyLinked: boolean };
+export const toManaged = (u: UserRecord): ManagedUser => ({ ...toPublic(u), passkeyLinked: !!u.oidcSub });
 const sameName = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
 const activeOwners = (users: UserRecord[]) => users.filter((u) => u.role === "owner" && u.active);
 
@@ -299,6 +305,23 @@ export async function linkUserToSignIn(id: string, sub: string): Promise<"linked
     if (all.some((x) => x.oidcSub === sub)) return "other" as const;
     u.oidcSub = sub;
     return "linked" as const;
+  });
+}
+
+/**
+ * Forget which person at the sign-in service this account belongs to, for when that person was
+ * deleted and made again there (they come back as someone new). The next passkey sign-in with the
+ * account's email links it again. Only the link is removed: the role, the sites, the password and
+ * open sessions stay as they are. `wasLinked` is false when there was nothing to remove.
+ */
+export async function unlinkUserFromSignIn(actor: Actor, id: string): Promise<{ user: UserRecord; wasLinked: boolean }> {
+  return mutate((all) => {
+    const u = all.find((x) => x.id === id);
+    if (!u) throw new UserError("That user no longer exists.", 404);
+    assertCanManage(actor, u);
+    const wasLinked = !!u.oidcSub;
+    delete u.oidcSub;
+    return { user: { ...u }, wasLinked };
   });
 }
 

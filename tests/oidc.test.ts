@@ -932,3 +932,96 @@ test("a sign-in that still needs Payroll's two-factor code does not link the acc
     assert.equal((await sso(z, "pending2fa@example.com", { claims: { sub: "sub-not-pending" } })).location, "/?sso=unknown", "refused before the code is even asked for");
   });
 });
+
+// ── Unlink: the person was deleted and made again at the sign-in service ────
+test("Unlink passkey sign-in: owners and administrators only, written to the activity log, nobody signed out, and the next passkey sign-in links again", async () => {
+  await withAutoCreate(async () => {
+    const all = async () => users.listUsers({ fresh: true });
+    const byName = async (name: string) => (await all()).find((u) => u.username === name)!;
+    /** A signed-in browser for an account that already exists (by its link when it has one). */
+    const jarFor = async (name: string, email: string) => {
+      const u = await byName(name);
+      const jar: Jar = new Map();
+      assert.equal((await sso(jar, email, u.oidcSub ? { claims: { sub: u.oidcSub } } : {})).location, "/", name);
+      assert.equal((await signedIn(jar)).body.username, name);
+      return jar;
+    };
+    const made = await users.createUser(null, { username: "relink", displayName: "Re Link", password: "relink password 1", role: "manager", notificationEmail: "relink@example.com" });
+    const a: Jar = new Map();
+    assert.equal((await sso(a, "relink@example.com", { claims: { sub: "sub-relink-old" } })).location, "/");
+    const owner = await jarFor("boss", "owner@example.com");
+    const admin = await jarFor("ana@example.com", "ana@example.com");
+    const manager = await jarFor("mgr", "mgr@example.com");
+    const url = `/api/users/${made.id}/unlink-sso`;
+
+    // Settings → Users says linked or not, and never who.
+    const listed = await go(owner, "GET", "/api/users");
+    assert.equal(listed.status, 200, listed.text);
+    const row = (name: string, list = listed) => (list.body as Record<string, unknown>[]).find((u) => u.username === name)!;
+    assert.equal(row("relink").passkeyLinked, true);
+    assert.equal(row("twin1").passkeyLinked, false);
+    for (const u of listed.body as Record<string, unknown>[]) {
+      assert.equal(typeof u.passkeyLinked, "boolean");
+      assert.equal(u.oidcSub, undefined);
+    }
+    for (const u of await all()) if (u.oidcSub) assert.ok(!listed.text.includes(u.oidcSub), "no link value in the list");
+    const meBefore = await signedIn(a);
+    assert.equal(meBefore.body.passkeyLinked, undefined, "the person's own page is as before");
+
+    // The person was deleted and made again at the sign-in service: they come back as someone new and are refused.
+    const stuck: Jar = new Map();
+    assert.equal((await sso(stuck, "relink@example.com", { claims: { sub: "sub-relink-new" } })).location, "/?sso=unknown");
+
+    // Who may not unlink.
+    const before = await byName("relink");
+    assert.equal((await go(manager, "POST", url, {})).status, 403, "a manager");
+    assert.equal((await go(a, "POST", url, {})).status, 403, "the person themselves, as a manager");
+    assert.equal((await go(new Map(), "POST", url, {})).status, 401, "nobody signed in");
+    const noHeader = await fetch(base + url, { method: "POST", headers: { Cookie: cookieHeader(owner), "Content-Type": "application/json" }, body: "{}" });
+    assert.equal(noHeader.status, 403, "a cross-site post riding on the owner's cookie");
+    const bossId = (await byName("boss")).id;
+    const onOwner = await go(admin, "POST", `/api/users/${bossId}/unlink-sso`, {});
+    assert.equal(onOwner.status, 403, "an administrator on an owner");
+    assert.ok((await byName("boss")).oidcSub, "the owner is still linked");
+    assert.equal((await byName("relink")).oidcSub, "sub-relink-old", "still linked after every refusal");
+    assert.equal((await auditRows("user.unlink-sso")).length, 0);
+    assert.equal((await go(owner, "POST", "/api/users/u_nope/unlink-sso", {})).status, 404);
+
+    // An administrator unlinks: no password asked, only the link goes.
+    const done = await go(admin, "POST", url, {});
+    assert.equal(done.status, 200, done.text);
+    assert.deepEqual(done.body, { ok: true, passkeyLinked: false });
+    const after = await byName("relink");
+    assert.equal(after.oidcSub, undefined);
+    assert.equal(after.role, "manager");
+    assert.equal(after.active, true);
+    assert.equal(after.sessionVersion, before.sessionVersion, "nobody is signed out");
+    assert.equal(after.passwordHash, before.passwordHash);
+    const rest = (u: Record<string, unknown>) => { const { oidcSub: _o, ...r } = u; return JSON.stringify(r); };
+    assert.equal(rest(after as never), rest(before as never), "only the link was removed");
+    const meAfter = await signedIn(a);
+    assert.equal(meAfter.status, 200, "their open session still works");
+    assert.equal(meAfter.text, meBefore.text);
+    const rows = await auditRows("user.unlink-sso");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].target, `user:${made.id}`);
+    assert.match(rows[0].detail, /^relink: passkey sign-in unlinked/);
+    assert.doesNotMatch(JSON.stringify(rows[0]), /sub-relink/, "the activity log does not hold the link value");
+    assert.equal(row("relink", await go(owner, "GET", "/api/users")).passkeyLinked, false);
+    // Again changes nothing and writes nothing.
+    assert.equal((await go(owner, "POST", url, {})).status, 200);
+    assert.equal((await auditRows("user.unlink-sso")).length, 1);
+
+    // The next passkey sign-in links the account to the person as they are now.
+    const b: Jar = new Map();
+    assert.equal((await sso(b, "relink@example.com", { claims: { sub: "sub-relink-new" } })).location, "/");
+    assert.equal((await signedIn(b)).body.username, "relink");
+    const linked = await byName("relink");
+    assert.equal(linked.oidcSub, "sub-relink-new");
+    assert.equal(linked.role, "manager");
+    assert.equal(row("relink", await go(owner, "GET", "/api/users")).passkeyLinked, true);
+    // Who they were before no longer gets in.
+    assert.equal((await sso(new Map(), "relink@example.com", { claims: { sub: "sub-relink-old" } })).location, "/?sso=unknown");
+    assert.equal((await signedIn(a)).status, 200);
+  });
+});

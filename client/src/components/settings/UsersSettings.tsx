@@ -60,6 +60,10 @@ export function UsersSettings() {
     if (ok) await run("Two-factor reset", () => api("POST", `/api/users/${u.id}/2fa/reset`));
   };
   const clearLock = async (u: SessionUser) => run("Sign-in lock cleared", () => api("POST", `/api/users/${u.id}/clear-lock`));
+  const unlinkPasskey = async (u: SessionUser) => {
+    const ok = await confirm({ title: `Unlink passkey sign-in for ${u.displayName || u.username}?`, description: "Their next passkey sign-in will link again.", confirmLabel: "Unlink" });
+    if (ok) await run("Passkey sign-in unlinked", () => api("POST", `/api/users/${u.id}/unlink-sso`));
+  };
   const signOutUser = async (u: SessionUser) => run("Signed out everywhere", () => api("POST", `/api/users/${u.id}/logout-all`));
 
   const siteNames = (u: SessionUser) => {
@@ -97,6 +101,12 @@ export function UsersSettings() {
                       <td className="px-4 py-2.5">
                         <p className="font-medium">{u.displayName || u.username}{self && <span className="ml-1.5 text-xs font-normal text-muted-foreground">(you)</span>}</p>
                         <p className="text-xs text-muted-foreground">Signs in as <span className="font-mono">{u.username}</span>{u.notificationEmail ? ` · ${u.notificationEmail}` : ""}</p>
+                        {u.passkeyLinked && (
+                          <p className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground" data-testid={`text-passkey-linked-${u.username}`}>
+                            <span>Passkey sign-in: linked</span>
+                            {manage && <Button variant="outline" size="sm" className="h-7 px-2.5 text-xs" onClick={() => void unlinkPasskey(u)} aria-label={`Unlink passkey sign-in for ${u.displayName || u.username}`} data-testid={`button-unlink-passkey-${u.username}`}>Unlink</Button>}
+                          </p>
+                        )}
                         <p className="mt-0.5 text-xs text-muted-foreground md:hidden">{siteNames(u)}<span className="sm:hidden"> · Last sign-in {u.id === me?.id ? "now" : u.lastLoginAt ? timeAgo(u.lastLoginAt) : "never"}</span></p>
                       </td>
                       <td className="px-4 py-2.5">

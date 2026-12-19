@@ -9,7 +9,7 @@ import { clearSessionCookie, passwordKey, clearSetupCode, currentUser, loginThro
 import { actorOf, audit, queryAudit } from "./audit";
 import { loginTargetId,
   type UserRecord, ROLE_LABELS, bumpSessionVersion, createUser, createUserSchema, deleteUser, displayNameSchema, getUser, listUsers,
-  isAdmin, notificationEmailSchema, passwordSchema, setUserPassword, setupRequired, toPublic, updateProfile, updateUser, updateUserSchema, usernameSchema, authenticate,
+  isAdmin, notificationEmailSchema, passwordSchema, setUserPassword, setupRequired, toManaged, toPublic, unlinkUserFromSignIn, updateProfile, updateUser, updateUserSchema, usernameSchema, authenticate,
 } from "./users";
 import { verifyHash } from "./passwords";
 import { loginStep } from "./twofactor";
@@ -194,7 +194,7 @@ export function registerAuthRoutes(app: Express) {
 
   // ── Users (owner / admin; the authorize middleware checks the role) ─────────
   app.get("/api/users", h(async (_req, res) => {
-    res.json((await listUsers({ fresh: true })).map(toPublic));
+    res.json((await listUsers({ fresh: true })).map(toManaged));
   }));
 
   app.post("/api/users", h(async (req, res) => {
@@ -253,6 +253,15 @@ export function registerAuthRoutes(app: Express) {
     clearAccountLock(target.id);
     audit({ ...actorOf(req, res), action: "user.clear-lock", target: `user:${target.id}`, detail: `${target.username}: sign-in lock cleared` });
     res.json({ ok: true });
+  }));
+
+  // The person was deleted and made again at the sign-in service, so they come back as someone new there:
+  // forget the old link and their next passkey sign-in links the account again. Nobody is signed out.
+  app.post("/api/users/:id/unlink-sso", h(async (req, res) => {
+    const actor = me(res);
+    const { user, wasLinked } = await unlinkUserFromSignIn(actor, String(req.params.id));
+    if (wasLinked) audit({ ...actorOf(req, res), action: "user.unlink-sso", target: `user:${user.id}`, detail: `${user.username}: passkey sign-in unlinked; the next passkey sign-in links it again` });
+    res.json({ ok: true, passkeyLinked: false });
   }));
 
   app.delete("/api/users/:id", h(async (req, res) => {

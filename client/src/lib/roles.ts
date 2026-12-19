@@ -17,6 +17,8 @@ export interface SessionUser {
   /** From Settings → Users → Roles (sent with bootstrap / me). Missing on older servers. */
   permissions?: Permission[];
   twoFactorEnabled?: boolean;
+  /** Settings → Users only: the account is linked to a person at the sign-in service. Never says who. */
+  passkeyLinked?: boolean;
   /** Where email notifications go. Empty = none. */
   notificationEmail?: string;
 }
