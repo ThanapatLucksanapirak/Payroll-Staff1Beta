@@ -6,7 +6,7 @@ Settings → About, next to the matching update.
 Add an entry with every pull request: a `## YYYY-MM-DD · Title (#74)` heading and a
 few short bullets written for the people who use the app, not for developers.
 
-## 2026-12-27 · Safer payroll: missed punches, names, hidden pay and closing (#75)
+## 2026-12-27 · Safer payroll: missed punches, names, hidden pay and closing
 - Clock-ins an offline tablet couldn't save now wait for a manager on Live instead of disappearing.
 - Renaming someone keeps their pay rate, advances and pay history. If a new name belongs to someone with pay history, you're asked whether it's the same person.
 - Before you mark a timesheet as final, it names punches still waiting, forgotten clock-outs, hours on the time clock that aren't in it, and shifts that look already paid on another timesheet.
