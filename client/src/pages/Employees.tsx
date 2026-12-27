@@ -3,7 +3,7 @@ import { Link } from "wouter";
 import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, Camera, ChevronDown, Dices, Download, Eye, EyeOff, Images, KeyRound, Loader2, Pencil, Plus, RefreshCw, Search, Trash2, Upload, UserRound } from "lucide-react";
 import { useApp } from "@/context/AppData";
-import { api, errorMessage, queryClient } from "@/lib/api";
+import { ApiError, api, errorMessage, queryClient } from "@/lib/api";
 import { can, canEdit, isAdmin } from "@/lib/roles";
 import { useToast } from "@/hooks/use-toast";
 import { useConfirm } from "@/components/ConfirmDialog";
@@ -25,6 +25,7 @@ import { PortalSettingsCard } from "@/components/settings/PortalSettings";
 import { SyncDialog, type SyncStatus } from "@/components/employees/SyncDialog";
 import { PublishDialog } from "@/components/employees/PublishDialog";
 import { EmployeePhotosDialog, FaceBadge, SitePhotosDialog, useFaceSummaries } from "@/components/face/FacePhotos";
+import { employeeKey } from "@shared/engine";
 
 export interface EmployeeRow { id: string; name: string; role: string; active: boolean; hasPin: boolean; email?: string; phone?: string; linked?: ("square" | "toast")[]; pinViewable?: boolean; createdAt: string; updatedAt: string }
 
@@ -285,7 +286,11 @@ function EmployeeDialog({ siteId, employee, onClose }: { siteId: string; employe
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [shownPin, setShownPin] = useState<string | null>(null);
+  // The name already has pay history here: someone has to say whether it's the same person.
+  const [askSame, setAskSame] = useState(false);
+  const [same, setSame] = useState(false);
   const pinOk = pin === "" || /^\d{4,6}$/.test(pin);
+  const renaming = !!employee && !!name.trim() && employeeKey(name) !== employeeKey(employee.name);
 
   const save = async () => {
     setBusy(true); setError(null);
@@ -293,13 +298,21 @@ function EmployeeDialog({ siteId, employee, onClose }: { siteId: string; employe
       const body: any = { name: name.trim(), role: role.trim(), active, email: email.trim(), phone: phone.trim() };
       if (pin) body.pin = pin;
       else if (clearPin) body.pin = null;
+      if (askSame && same) body.samePerson = true;
       if (employee) await api("PUT", `/api/sites/${siteId}/employees/${employee.id}`, body);
       else await api("POST", `/api/sites/${siteId}/employees`, body);
       await queryClient.invalidateQueries({ queryKey: ["/api/sites", siteId, "employees"] });
+      if (renaming) { // saved rates, advances and drafts now have the new name
+        void queryClient.invalidateQueries({ queryKey: ["/api/sites", siteId] });
+        void queryClient.invalidateQueries({ queryKey: ["/api/timesheets"] });
+      }
       if (pin) { setShownPin(pin); return; }
       toast({ title: employee ? "Employee saved" : `${name.trim()} added` });
       onClose();
-    } catch (e) { setError(errorMessage(e)); } finally { setBusy(false); }
+    } catch (e) {
+      setError(errorMessage(e));
+      if (e instanceof ApiError && e.body?.code === "pay_history") setAskSame(true);
+    } finally { setBusy(false); }
   };
 
   return (
@@ -318,7 +331,7 @@ function EmployeeDialog({ siteId, employee, onClose }: { siteId: string; employe
               <DialogDescription>Each person signs in to the time clock with their own PIN.</DialogDescription>
             </DialogHeader>
             <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); if (name.trim() && pinOk) void save(); }}>
-              <Field label="Name" hint="As it appears in timesheets."><Input autoFocus value={name} maxLength={80} onChange={(e) => setName(e.target.value)} data-testid="input-employee-name" /></Field>
+              <Field label="Name" hint={renaming ? "Their pay records and statements move to the new name. If this is someone new, add them as a new employee instead." : "As it appears in timesheets."}><Input autoFocus value={name} maxLength={80} onChange={(e) => { setName(e.target.value); if (askSame) { setAskSame(false); setSame(false); setError(null); } }} data-testid="input-employee-name" /></Field>
               <Field label="Role or title (optional)"><Input value={role} maxLength={60} onChange={(e) => setRole(e.target.value)} placeholder="e.g. Cook" /></Field>
               <div className="grid gap-3 sm:grid-cols-2">
                 <Field label="Email (optional)"><Input type="email" value={email} maxLength={120} onChange={(e) => setEmail(e.target.value)} autoComplete="off" data-testid="input-employee-email" /></Field>
@@ -342,9 +355,15 @@ function EmployeeDialog({ siteId, employee, onClose }: { siteId: string; employe
                 <Switch checked={active} onCheckedChange={setActive} />
               </label>
               {error && <p className="rounded-lg bg-danger-soft px-3 py-2 text-[13px] font-medium text-danger" role="alert">{error}</p>}
+              {askSame && (
+                <label className="flex min-h-10 cursor-pointer items-start gap-2 rounded-lg border border-border/80 px-3 py-2 text-[13px]">
+                  <Checkbox className="mt-0.5" checked={same} onCheckedChange={(v) => setSame(!!v)} data-testid="checkbox-same-person" />
+                  <span>This is the same person<span className="block text-xs text-muted-foreground">They'll see the earlier pay statements under this name.</span></span>
+                </label>
+              )}
               <DialogFooter>
                 <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
-                <Button type="submit" disabled={busy || !name.trim() || !pinOk} data-testid="button-save-employee">{busy && <Loader2 className="animate-spin" />}{employee ? "Save" : "Add employee"}</Button>
+                <Button type="submit" disabled={busy || !name.trim() || !pinOk || (askSame && !same)} data-testid="button-save-employee">{busy && <Loader2 className="animate-spin" />}{employee ? "Save" : "Add employee"}</Button>
               </DialogFooter>
             </form>
           </>
@@ -360,16 +379,60 @@ function ImportNamesDialog({ siteId, onClose }: { siteId: string; onClose: () =>
   const [skip, setSkip] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
   const picked = (q.data ?? []).filter((s) => !skip.has(s.name));
+  // Who the server didn't add yet, and why. Set after the first try, when there is anyone.
+  const [left, setLeft] = useState<{ needsDecision: { name: string; from: string }[]; skipped: { name: string; message: string }[] } | null>(null);
+  const [same, setSame] = useState<Set<string>>(new Set());
 
   const run = async () => {
     setBusy(true);
     try {
-      const r = await api<{ created: EmployeeRow[]; skipped: string[] }>("POST", `/api/sites/${siteId}/employees/import`, { names: picked.map((p) => p.name) });
+      const body = left ? { names: [...same], samePerson: [...same] } : { names: picked.map((p) => p.name) };
+      const r = await api<{ created: EmployeeRow[]; needsDecision: { name: string; from: string }[]; skipped: { name: string; message: string }[] }>("POST", `/api/sites/${siteId}/employees/import`, body);
       await queryClient.invalidateQueries({ queryKey: ["/api/sites", siteId, "employees"] });
-      toast({ title: `${r.created.length} employee${r.created.length === 1 ? "" : "s"} added`, description: "Give each one a PIN so they can clock in." });
-      onClose();
+      if (r.created.length) toast({ title: `${r.created.length} employee${r.created.length === 1 ? "" : "s"} added`, description: "Give each one a PIN so they can clock in." });
+      setSame(new Set());
+      if (r.needsDecision.length || r.skipped.length) setLeft(r); else onClose();
     } catch (e) { toast({ title: "Couldn't import", description: errorMessage(e), variant: "destructive" }); } finally { setBusy(false); }
   };
+
+  if (left) return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="max-w-md" data-testid="dialog-import-decide">
+        <DialogHeader>
+          <DialogTitle>{left.needsDecision.length ? "Are these the same people?" : "Not added"}</DialogTitle>
+          <DialogDescription>{left.needsDecision.length ? "These names already have pay history here. Tick each one who is the same person. If it's someone new, use Add employee with a slightly different name." : "These names couldn't be added."}</DialogDescription>
+        </DialogHeader>
+        <div className="max-h-[50dvh] space-y-3 overflow-y-auto">
+          {left.needsDecision.length > 0 && (
+            <div className="divide-y divide-border/70 rounded-xl border border-border/80">
+              {left.needsDecision.length > 1 && (
+                <label className="flex min-h-11 cursor-pointer items-center gap-3 px-3 py-2 text-sm text-muted-foreground">
+                  <Checkbox checked={left.needsDecision.every((s) => same.has(s.name))} onCheckedChange={(v) => setSame(new Set(v ? left.needsDecision.map((s) => s.name) : []))} data-testid="checkbox-import-same-all" />
+                  All of them
+                </label>
+              )}
+              {left.needsDecision.map((s) => (
+                <label key={s.name} className="flex min-h-11 cursor-pointer items-center gap-3 px-3 py-2 text-sm hover:bg-foreground/[0.02]">
+                  <Checkbox checked={same.has(s.name)} onCheckedChange={(v) => { const n = new Set(same); v ? n.add(s.name) : n.delete(s.name); setSame(n); }} aria-label={`${s.name}: this is the same person`} />
+                  <span className="min-w-0 flex-1 truncate font-medium" title={s.name}>{s.name}</span>
+                  <span className="shrink-0 text-xs text-muted-foreground">{s.from.charAt(0).toUpperCase() + s.from.slice(1)}</span>
+                </label>
+              ))}
+            </div>
+          )}
+          {left.skipped.length > 0 && (
+            <ul className="space-y-1 rounded-xl bg-danger-soft px-3 py-2.5 text-[13px] text-danger" role="alert">
+              {left.skipped.map((s) => <li key={s.name}><span className="font-medium">{s.name}</span>: {s.message}</li>)}
+            </ul>
+          )}
+        </div>
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose}>Close</Button>
+          {left.needsDecision.length > 0 && <Button disabled={busy || !same.size} onClick={run} data-testid="button-confirm-import-same">{busy && <Loader2 className="animate-spin" />}Add {same.size || ""}</Button>}
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
 
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>

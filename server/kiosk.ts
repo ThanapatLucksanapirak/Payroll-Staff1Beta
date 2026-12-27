@@ -17,7 +17,7 @@ import { getSiteConfig, listNotes } from "./kioskConfig";
 import { decodePhoto, deletePhoto, savePhoto } from "./kioskPhotos";
 import { checkFaceJpeg, loadFaceModel, setFaceWorkerAlert } from "./faceCheck";
 import { matchFace, recordFaceAlert, requiredTemplates } from "./faceData";
-import { registerKioskDeviceFeatureRoutes } from "./kioskFeatures";
+import { holdQueuedPunch, isHeld, registerKioskDeviceFeatureRoutes } from "./kioskFeatures";
 import { getAuthSecret } from "./config";
 import { db } from "./db";
 import type { DataStore } from "./db/types";
@@ -301,6 +301,17 @@ function lockedResponse(res: Response, ms: number) {
   return res.status(429).json({ error: `Too many wrong PINs. Try again in ${secs < 90 ? `${secs} seconds` : `${Math.ceil(secs / 60)} minutes`}.`, code: "locked", retryAfter: secs });
 }
 
+/**
+ * One PIN attempt on a device: the employee, or null for a wrong PIN, which counts
+ * toward the lock. While the device is locked the PIN isn't looked at ("locked").
+ */
+async function tryPin(device: KioskDevice, site: Site, pin: string | undefined, employeeId: string | undefined): Promise<StoredEmployee | "locked" | null> {
+  if (pinLockedFor(device.id)) return "locked";
+  const e = PIN_RE.test(pin ?? "") ? await findByPin(site.id, pin!, employeeId || undefined) : null;
+  recordPin(device.id, !!e);
+  return e;
+}
+
 /** Check a PIN (or a ticket from /identify) and return the employee. Sends the error response itself. */
 export async function authenticateEmployee(req: Request, res: Response, body: { pin?: string; employeeId?: string; ticket?: string }): Promise<StoredEmployee | null> {
   const { device, site } = ctx(res);
@@ -311,20 +322,23 @@ export async function authenticateEmployee(req: Request, res: Response, body: { 
     if (!body.pin) { res.status(401).json({ error: "That took too long. Enter your PIN again.", code: "ticket" }); return null; }
   }
   return withPinAttempt(device.id, async () => {
+    const e = await tryPin(device, site, body.pin, body.employeeId);
+    if (e && e !== "locked") return e;
     const locked = pinLockedFor(device.id);
     if (locked) { lockedResponse(res, locked); return null; }
-    const pin = String(body.pin ?? "");
-    const e = PIN_RE.test(pin) ? await findByPin(site.id, pin, body.employeeId || undefined) : null;
-    recordPin(device.id, !!e);
-    if (!e) {
-      const nowLocked = pinLockedFor(device.id);
-      if (nowLocked) { lockedResponse(res, nowLocked); return null; }
-      const left = pinTriesLeft(device.id);
-      res.status(403).json({ error: left <= 2 ? `That PIN didn't match. ${left} ${left === 1 ? "try" : "tries"} left before this clock locks for a while.` : "That PIN didn't match. Try again.", code: "pin", triesLeft: left });
-      return null;
-    }
-    return e;
+    const left = pinTriesLeft(device.id);
+    res.status(403).json({ error: left <= 2 ? `That PIN didn't match. ${left} ${left === 1 ? "try" : "tries"} left before this clock locks for a while.` : "That PIN didn't match. Try again.", code: "pin", triesLeft: left });
+    return null;
   });
+}
+
+/** Who a queued punch says it's from, when its PIN didn't prove it, and why it wasn't proven. */
+async function claimedPerson(site: Site, employeeId: string | undefined, tapped: string | null | undefined): Promise<{ id: string; name: string; why: string }> {
+  const e = employeeId ? await getEmployee(site.id, employeeId) : undefined;
+  if (e) return { id: e.id, name: e.name, why: e.active ? "Wrong PIN, so check it was them." : "This person isn't active here, so the PIN can't be checked." };
+  // Removed from the employee list since: their punches still have the name.
+  const past = employeeId ? await (await db()).listPunches({ siteId: site.id, employeeId, from: new Date(Date.now() - 60 * 86_400_000).toISOString() }) : [];
+  return { id: employeeId ?? "", name: past[past.length - 1]?.employeeName || tapped?.trim() || "Unknown person", why: "This person isn't in the employee list, so the PIN can't be checked." };
 }
 
 /**
@@ -457,7 +471,14 @@ export function registerKioskRoutes(app: Express) {
 
   app.post("/api/kiosk/punch", h(async (req, res) => {
     const { site, device } = ctx(res);
-    if (!kioskEnabled(site)) return res.status(403).json({ error: "The time clock is turned off for this location.", code: "disabled" });
+    // A punch from the tablet's offline queue carries `at`, the time of the tap; a live
+    // punch never does (it's stamped here), so this doesn't depend on the tablet's clock.
+    // Tablet pages delete a queued punch the server refuses, so one that can't be
+    // accepted is kept as a request for a manager (hold, below) and answered 200.
+    const queued = !!req.body?.at;
+    if (!queued && !kioskEnabled(site)) return res.status(403).json({ error: "The time clock is turned off for this location.", code: "disabled" });
+    // An unusable station or photo mustn't cost a queued punch.
+    const extra = (max: number) => { const s = z.string().max(max).nullish(); return queued ? s.catch(null) : s; };
     const body = z.object({
       id: z.string().regex(PUNCH_ID_RE, "Invalid punch id."),
       type: z.enum(PUNCH_TYPES),
@@ -465,9 +486,11 @@ export function registerKioskRoutes(app: Express) {
       pin: z.string().max(12).optional(),
       employeeId: z.string().max(64).optional(),
       at: z.string().max(40).optional(),
-      station: z.string().max(80).nullish(),
+      station: extra(80),
       /** JPEG data URL from the front camera, or null when the camera was unavailable. */
-      photo: z.string().max(300_000).nullish(),
+      photo: extra(300_000),
+      /** The name that was tapped, on a queued punch (only used when the person can't be found). */
+      name: extra(80),
     }).parse(req.body);
 
     // Punches for one employee are handled strictly in the order they arrive, from
@@ -491,18 +514,45 @@ export function registerKioskRoutes(app: Express) {
       return res.json({ punch: { id: prior.id, type: prior.type, at: prior.at }, employee: { id: prior.employeeId, name: prior.employeeName }, ...clockView(st), duplicate: true, notes: [] });
     }
 
+    // Already dealt with, before the PIN is looked at (a repeat isn't another guess):
+    // waiting for a manager, or saved before this tablet was set up again.
+    if (queued && prior?.siteId === site.id) return res.json({ duplicate: true });
+    if (queued && (await isHeld(site.id, body.id))) return res.json({ held: true });
+
     const now = Date.now();
     let at = now;
+    const problems: string[] = [];
+    /** Keep this queued punch for a manager. The answer never says why, or whether the PIN was right. */
+    const hold = async (who: { id: string; name: string }, why: string, unverified = false) => {
+      await holdQueuedPunch(site.id, device.id, req.ip ?? "", { id: body.id, type: body.type, at: new Date(at).toISOString(), employeeId: who.id, employeeName: who.name, refused: why, unverified });
+      return res.json({ held: true });
+    };
     if (body.at) {
+      if (!kioskEnabled(site)) problems.push("The time clock was turned off for this location.");
       const t = Date.parse(body.at);
-      if (!Number.isFinite(t)) return res.status(400).json({ error: "Invalid time.", code: "time" });
-      if (t > now + 2 * 60_000) return res.status(422).json({ error: "This device's clock is ahead of the server. Check the tablet's date and time.", code: "time" });
-      if (t < now - 24 * 3600_000) return res.status(422).json({ error: "This punch is more than 24 hours old and wasn't saved. Ask a manager to add it.", code: "time" });
-      at = Math.min(t, now);
+      if (!Number.isFinite(t)) problems.push("The tablet's time can't be read, so this is when it arrived.");
+      else if (t > now + 2 * 60_000) problems.push("The tablet's clock was ahead, so check the time.");
+      else if (t < now - 24 * 3600_000) problems.push("It was more than 24 hours old when it arrived.");
+      if (Number.isFinite(t)) at = t > now && t <= now + 2 * 60_000 ? now : t;
     }
 
-    const e = await authenticateEmployee(req, res, body);
-    if (!e) return;
+    let e: StoredEmployee | null;
+    if (queued) {
+      const who = await withPinAttempt(device.id, () => tryPin(device, site, body.pin, body.employeeId));
+      if (who === "locked") return lockedResponse(res, Math.max(1000, pinLockedFor(device.id)));
+      if (!who) {
+        const claim = await claimedPerson(site, body.employeeId, body.name);
+        return hold(claim, [claim.why, ...problems].join(" "), true);
+      }
+      if (problems.length) return hold(who, problems.join(" "));
+      e = who;
+    } else {
+      e = await authenticateEmployee(req, res, body);
+      if (!e) return;
+    }
+    const person = e;
+    // A queued punch that doesn't fit is explained to a manager, not to the person at the tablet.
+    const audience = queued ? "admin" as const : "kiosk" as const;
     // A live punch is stamped now, in arrival order (the PIN check may have taken a moment).
     if (!body.at) at = Math.max(at, Date.now());
 
@@ -522,15 +572,21 @@ export function registerKioskRoutes(app: Express) {
     // server decides what counts as offline: only an `at` more than 2 minutes
     // old. A fresher `at` is treated as live, so sending one can't skip the check.
     const queuedOffline = !!body.at && at < now - 2 * 60_000;
+    /** Refuse over the photo. A queued punch less than 2 minutes old gets the same answer, but is kept for a manager first. */
+    const refusePhoto = async (why: string, answer: { error: string; code: "photo"; reason?: string }) => {
+      if (!queued) return res.status(422).json(answer);
+      await holdQueuedPunch(site.id, device.id, req.ip ?? "", { id: body.id, type: body.type, at: new Date(at).toISOString(), employeeId: person.id, employeeName: person.name, refused: why, unverified: false });
+      return res.status(422).json({ ...answer, held: true });
+    };
     // Face match on for this person: a photo is needed whatever the device's photo setting.
     const templates = requiredTemplates(site.id, e.id);
     const takesPhoto = options.photo || !!templates;
     if (takesPhoto && !queuedOffline && !body.photo) {
-      return res.status(422).json({ error: "Face not detected. This time clock takes a photo with each punch: show your face to the camera and try again.", code: "photo" });
+      return refusePhoto("It came without a photo.", { error: "Face not detected. This time clock takes a photo with each punch: show your face to the camera and try again.", code: "photo" });
     }
     const photoBytes = takesPhoto && body.photo ? decodePhoto(body.photo) : null;
     if (takesPhoto && !queuedOffline && !photoBytes) {
-      return res.status(422).json({ error: "The photo didn't come through. Show your face to the camera and try again.", code: "photo" });
+      return refusePhoto("Its photo can't be read.", { error: "The photo didn't come through. Show your face to the camera and try again.", code: "photo" });
     }
     // Face match on for this person: the face must also be theirs (closest
     // reference photo at most 0.5 away). A live punch that doesn't match is
@@ -543,7 +599,7 @@ export function registerKioskRoutes(app: Express) {
       if (!queuedOffline) {
         await recordFaceAlert(site.id, { employeeId: e.id, employeeName: e.name, type: body.type, at: new Date(at).toISOString(), distance: null, reason: "unreadable", deviceName: device.name }, photoBytes)
           .catch((err) => console.error(`[face] could not record a face alert: ${err?.message ?? err}`));
-        return res.status(422).json({
+        return refusePhoto("Their face data can't be read, so the photo wasn't checked.", {
           error: "Face match isn't working for you right now. Ask a manager to add your punch.",
           code: "photo", reason: "unreadable",
         });
@@ -553,8 +609,9 @@ export function registerKioskRoutes(app: Express) {
     // A punch that will be refused for the wrong action (clock out when not clocked in)
     // is refused now, before the face check: that check costs about 0.3 s of CPU.
     if (takesPhoto && photoBytes) {
-      const problem = await punchStateProblem({ id: body.id, site, employee: e, type: body.type, at: new Date(at).toISOString(), audience: "kiosk" });
+      const problem = await punchStateProblem({ id: body.id, site, employee: e, type: body.type, at: new Date(at).toISOString(), audience });
       if (problem) {
+        if (queued) return hold(e, problem);
         const st = await employeeClock(site, e.id);
         const check = checkAction(st.status, body.type);
         return res.status(409).json({
@@ -573,7 +630,7 @@ export function registerKioskRoutes(app: Express) {
           if (!queuedOffline) {
             await recordFaceAlert(site.id, { employeeId: e.id, employeeName: e.name, type: body.type, at: new Date(at).toISOString(), distance: m.distance, reason: "mismatch", deviceName: device.name }, photoBytes)
               .catch((err) => console.error(`[face] could not record a face alert: ${err?.message ?? err}`));
-            return res.status(422).json({
+            return refusePhoto("The face in its photo didn't match.", {
               error: "Face not recognized. Look straight at the camera and try again. If it keeps happening, ask a manager to add your punch.",
               code: "photo", reason: "mismatch",
             });
@@ -590,7 +647,9 @@ export function registerKioskRoutes(app: Express) {
             : face.reason === "bad_image"
               ? "The photo didn't come through. Show your face to the camera and try again."
               : "Face not detected. Move closer to the camera and look straight at it, then try again.";
-          return res.status(face.reason === "unavailable" || face.reason === "busy" ? 503 : 422).json({ error, code: "photo", reason: face.reason });
+          // 503: the tablet keeps a queued punch and sends it again.
+          if (face.reason === "unavailable" || face.reason === "busy") return res.status(503).json({ error, code: "photo", reason: face.reason });
+          return refusePhoto(face.reason === "bad_image" ? "Its photo can't be read." : "No face was found in its photo.", { error, code: "photo", reason: face.reason });
         }
         // A punch saved offline: kept, but flagged for the manager ("unchecked" when the check couldn't run)
         meta.face = face.reason === "unavailable" || face.reason === "busy" ? "unchecked" : "missing";
@@ -607,10 +666,11 @@ export function registerKioskRoutes(app: Express) {
     let result: Awaited<ReturnType<typeof recordPunch>>;
     try {
       result = await recordPunch({
-        id: body.id, site, employee: e, type: body.type, at: new Date(at).toISOString(), source: "kiosk", deviceId: device.id, audience: "kiosk", meta,
+        id: body.id, site, employee: e, type: body.type, at: new Date(at).toISOString(), source: "kiosk", deviceId: device.id, audience, meta,
       });
     } catch (err) {
       if (photoSaved) deletePhoto(site.id, body.id);
+      if (queued && err instanceof PunchError) return hold(e, err.message);
       // Wrong action for the current state: say what makes sense instead.
       if (err instanceof PunchError && err.code === "state") {
         const st = await employeeClock(site, e.id);

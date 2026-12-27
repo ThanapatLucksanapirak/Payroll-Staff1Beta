@@ -55,6 +55,42 @@ export function matchName<T extends { name: string; active: boolean }>(list: T[]
 }
 
 // ── Pay statements ───────────────────────────────────────────────────────────
+/** Someone who is, or was, on a location's staff list, with the names they had before a rename. */
+export interface NamedPerson extends PortalEmployee {
+  formerNames?: string[];
+  /** By former name (employeeKey): the timesheets that had it when it was changed. Only on those is it this person. */
+  formerSheets?: Record<string, string[]>;
+  updatedAt?: string;
+}
+/** A timesheet, as far as knowing whose name is on it goes. */
+export interface SheetRef { id: string; createdAt?: string | null }
+
+/** Did this timesheet already have the person's former name `k` when it was changed? */
+function wasOn(p: NamedPerson, k: string, sheet: SheetRef): boolean {
+  if (!p.formerNames?.some((n) => employeeKey(n) === k)) return false;
+  const sheets = p.formerSheets?.[k];
+  // Records from before the list was kept: whatever was made before the person's entry last changed.
+  return sheets ? sheets.includes(sheet.id) : Date.parse(sheet.createdAt ?? "") < Date.parse(p.updatedAt ?? "");
+}
+
+/**
+ * Who a name on a timesheet is. Not `sure`: it's a former name on a timesheet that got it
+ * after the rename, so it could be the same person or somebody else with that name.
+ */
+export function ownerOf(name: string, sheet: SheetRef | null, people: NamedPerson[]): { person: NamedPerson; sure: boolean } | null {
+  const k = employeeKey(name);
+  const person = (sheet && people.find((p) => wasOn(p, k, sheet))) || people.find((p) => employeeKey(p.name) === k);
+  if (person) return { person, sure: true };
+  const was = people.find((p) => p.formerNames?.some((n) => employeeKey(n) === k));
+  return was ? { person: was, sure: false } : null;
+}
+
+/** The name this person was paid under on a finalized timesheet, or null when they aren't on it. */
+export function paidName(result: Pick<AnalysisResult, "employees">, sheet: SheetRef, emp: PortalEmployee, people: NamedPerson[]): string | null {
+  const mine = result.employees.filter((e) => { const o = e.excluded ? null : ownerOf(e.name, sheet, people); return !!o?.sure && o.person.id === emp.id; });
+  return (mine.find((e) => employeeKey(e.name) === employeeKey(emp.name)) ?? mine[0])?.name ?? null;
+}
+
 /** The (included) summary for this person in a computed timesheet, matched by name like pay statements and YTD. */
 export function employeeSummaryFor(result: Pick<AnalysisResult, "employees">, name: string): EmployeeSummary | null {
   const k = employeeKey(name);

@@ -133,6 +133,8 @@ export interface DataStore {
   /** Write a consistent snapshot of the database to a file, if the store supports it. */
   snapshotTo?(file: string): Promise<void>;
   health(): Promise<DatabaseHealth>;
+  /** Throws when payroll data can't be read, or can't be saved as far as that shows without writing. Quick, never waits for a lock, changes nothing. */
+  check(): Promise<void>;
   close(): void;
 }
 

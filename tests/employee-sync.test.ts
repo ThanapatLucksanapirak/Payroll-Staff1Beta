@@ -356,6 +356,20 @@ describe("sync endpoints", () => {
     assert.ok(r.body.results[0].ok);
   });
 
+  test("a former name of someone on the list isn't added as a new person, even with a yes", async () => {
+    assert.equal((await call("POST", `${S()}/employees`, { name: "Ivy Then" })).status, 200);
+    const shifts = [{ id: "s1", employee: "Ivy Then", date: "2026-01-05", start: 600, end: 1260, breakMinutes: 0, role: "", source: "csv", note: "" }];
+    const doc = { siteId, label: "Ivy", filename: "ivy.csv", source: "csv", status: "final", notes: "", periodStart: "2026-01-05", periodEnd: "2026-01-05", shifts, employees: [], manualEmployees: [], rules: {} };
+    assert.equal((await call("POST", "/api/timesheets", { doc })).status, 200);
+    assert.equal((await call("PUT", `${S()}/employees/${(await emp("Ivy Then")).id}`, { name: "Ivy Now" })).status, 200);
+    team.push({ id: "tmI", given_name: "Ivy", family_name: "Then", status: "ACTIVE" });
+    const i = item(await preview(), "r:tmI");
+    assert.equal(i.blocked, "Ivy Now is already on the list and used to be called Ivy Then. Same person? Give both the same email. Someone else? Change the name slightly in Square first.");
+    const r = await apply([{ key: i.key, fingerprint: i.fingerprint, action: "create", sameAsHistory: true }]);
+    assert.equal(r.body.results[0].ok, false);
+    assert.equal((await employees()).filter((e) => /^Ivy/.test(e.name)).length, 1);
+  });
+
   test("bad input is refused", async () => {
     assert.equal((await apply([])).status, 400);
     assert.equal((await call("POST", `${S()}/employees`, { name: "Bad Mail", email: "nope" })).status, 400);

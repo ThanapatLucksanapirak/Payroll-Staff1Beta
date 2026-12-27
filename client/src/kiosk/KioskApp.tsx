@@ -4,7 +4,7 @@ import { type ClockStatus, type PunchType, PUNCH_LABELS, allowedActions, statusA
 import { checkAction } from "@shared/kiosk";
 import {
   type Identified, type KioskNote, type KioskOptions, type KioskState, type PunchResult, type RosterEmployee, KioskError, cache, clockOffset,
-  flushQueue, queue, request, serverNow, token, uuid,
+  flushQueue, punchesOf, queue, request, serverNow, switchPairing, token, uuid,
 } from "./api";
 import { type CameraStatus, useCamera } from "./camera";
 import { ACTION_STYLE, BigSecondary, duration, firstName, fmt, initials, timeOf, useIdle } from "./ui";
@@ -17,6 +17,9 @@ const STATUS_DOT: Record<ClockStatus, string> = { in: "bg-emerald-600", break: "
 const DEFAULT_OPTIONS: KioskOptions = { photo: false, idleSeconds: 10, stations: [], breakReminderHours: null };
 /** Times a punch is sent again, on its own, when the face check answers "busy". */
 const FACE_BUSY_RETRIES = 2;
+
+/** Pairing link: /kiosk#pair=<token> */
+const PAIR_LINK = /[#&]pair=([A-Za-z0-9_-]{20,200})/;
 
 /** Who is at the kiosk right now, and how they signed in. */
 /** Milliseconds on a clock that never jumps when the device's time is changed. */
@@ -61,19 +64,27 @@ export function KioskApp() {
   const [managerPin, setManagerPin] = useState<string | null>(null);
   const exitFullscreen = useRef<(() => void) | null>(null);
 
-  // Pairing link: /kiosk#pair=<token>
+  /** This tablet's location, once known: punches made at another one aren't sent from here. */
+  const siteRef = useRef<string | null>(state ? state.site.id : null);
+  const [linking, setLinking] = useState(() => PAIR_LINK.test(window.location.hash));
   useEffect(() => {
-    const m = /[#&]pair=([A-Za-z0-9_-]{20,200})/.exec(window.location.hash);
-    if (m) {
-      token.set(m[1]);
-      queue.save([]);
-      history.replaceState(null, "", window.location.pathname);
+    if (siteRef.current) queue.stamp(siteRef.current);
+    const m = PAIR_LINK.exec(window.location.hash);
+    if (!m) return;
+    history.replaceState(null, "", window.location.pathname);
+    // Setting the tablet up again never clears unsent punches.
+    void switchPairing(m[1]).then((changed) => {
+      if (changed) { siteRef.current = null; setState(null); }
+      setPending(queue.all().length);
       setPaired(true);
-    }
+      setLinking(false);
+    });
   }, []);
 
   const unpair = useCallback((message?: string) => {
     token.clear();
+    siteRef.current = null;
+    setPending(queue.all().length);
     setPaired(false);
     setState(null);
     setScreen({ k: "home" });
@@ -92,6 +103,9 @@ export function KioskApp() {
       cache.set(s);
       setState(s);
       setOnline(true);
+      const elsewhere = queue.elsewhere(s.site.id);
+      if (siteRef.current !== s.site.id && elsewhere.length) setNotice(`${punchesOf(elsewhere, "unsent punch")} from another location ${elsewhere.length === 1 ? "is" : "are"} still on this tablet. Set it up there again to send ${elsewhere.length === 1 ? "it" : "them"}.`);
+      siteRef.current = s.site.id;
       // After a reload the lock is only known to the server: show its countdown again.
       if (s.pinLockSeconds && s.pinLockSeconds > 0) {
         const until = monoNow() + s.pinLockSeconds * 1000;
@@ -104,21 +118,23 @@ export function KioskApp() {
     }
   }, [unpair]);
 
-  const sync = useCallback(async () => {
-    if (!queue.all().length) { setPending(0); return; }
-    const r = await flushQueue();
+  const sync = useCallback(async (force = false) => {
+    setPending(queue.all().length);
+    if (!queue.all().length || !siteRef.current) return;
+    const r = await flushQueue({ siteId: siteRef.current, force });
     setPending(r.remaining);
     if (r.unpaired) return unpair("This time clock was removed from the admin app. Pair it again to continue.");
-    if (r.sent) { setOnline(true); void refresh(); }
-    if (r.rejected.length) {
-      const first = r.rejected[0];
-      setNotice(`${r.rejected.length === 1 ? "An offline punch" : `${r.rejected.length} offline punches`} couldn't be saved (${first.item.name}: ${first.message}) Please tell a manager.`);
+    if (r.sent || r.held.length) { setOnline(true); void refresh(); }
+    if (r.refused.length) {
+      setNotice(`${punchesOf(r.refused.map((x) => x.item), "offline punch")} couldn't be saved yet, and ${r.refused.length === 1 ? "is" : "are"} still on this tablet. ${r.refused[0].message} Please tell a manager.`);
+    } else if (r.held.length) {
+      setNotice(`${punchesOf(r.held, "offline punch")} went to a manager to check.`);
     }
   }, [refresh, unpair]);
 
   useEffect(() => {
-    if (!paired) return;
-    void refresh().then(sync);
+    if (!paired || linking) return;
+    void refresh().then(() => sync());
     const poll = setInterval(() => { void refresh(); void sync(); }, online ? 60_000 : 15_000);
     const back = () => { void refresh(); void sync(); };
     const gone = () => setOnline(false);
@@ -126,7 +142,7 @@ export function KioskApp() {
     window.addEventListener("offline", gone);
     document.addEventListener("visibilitychange", back);
     return () => { clearInterval(poll); window.removeEventListener("online", back); window.removeEventListener("offline", gone); document.removeEventListener("visibilitychange", back); };
-  }, [paired, online, refresh, sync]);
+  }, [paired, linking, online, refresh, sync]);
 
   useWakeLock(paired);
 
@@ -139,6 +155,7 @@ export function KioskApp() {
 
   const home = useCallback(() => { setBusy(false); setScreen({ k: "home" }); }, []);
 
+  if (linking) return <div className="kiosk-safe flex h-full flex-col"><Splash online onRetry={refresh} /></div>;
   if (!paired) return <div className="kiosk-safe flex h-full flex-col"><PairScreen notice={notice} onPaired={() => { setNotice(null); setPaired(true); }} /></div>;
   if (!state) return <div className="kiosk-safe flex h-full flex-col"><Splash online={online} onRetry={refresh} /></div>;
 
@@ -180,10 +197,15 @@ export function KioskApp() {
     });
   };
 
-  const queueIt = (type: PunchType, sess: Session, photo: string | null | undefined, station: string | null) => {
+  /** `id`: a punch the server may already have, when no answer came back. Sent again under the same id, it counts once. */
+  const queueIt = (type: PunchType, sess: Session, photo: string | null | undefined, station: string | null, id = uuid()) => {
     const at = new Date(serverNow()).toISOString();
-    queue.add({ id: uuid(), type, employeeId: sess.who.employee.id, name: sess.who.employee.name, pin: sess.pin, at, tries: 0, station, ...(photo !== undefined ? { photo } : {}) });
+    const kept = queue.add({ id, type, employeeId: sess.who.employee.id, name: sess.who.employee.name, pin: sess.pin, at, tries: 0, siteId: state.site.id, station, ...(photo !== undefined ? { photo } : {}) });
     setPending(queue.all().length);
+    if (!kept) {
+      setBusy(false);
+      return setScreen({ ...only(sess), k: "actions", error: "This tablet is full, so your punch wasn't saved. Tell a manager." });
+    }
     setRoster(sess.who.employee.id, statusAfter(type), at);
     setBusy(false);
     setScreen({ k: "done", c: { type, name: sess.who.employee.name, at, tone: "queued", station, note: "Saved on this tablet. It will be sent when the connection is back." } });
@@ -193,9 +215,10 @@ export function KioskApp() {
   const send = async (type: PunchType, sess: Session, photo: string | null | undefined, station: string | null) => {
     if (sess.offline) return queueIt(type, sess, photo, station);
     setBusy(true);
+    const id = uuid();
     try {
       const body = {
-        id: uuid(), type, ticket: sess.who.ticket, pin: sess.pin, employeeId: sess.who.employee.id,
+        id, type, ticket: sess.who.ticket, pin: sess.pin, employeeId: sess.who.employee.id,
         ...(station ? { station } : {}), ...(photo !== undefined ? { photo } : {}),
       };
       // When many people punch at once the face check may answer "busy" before it
@@ -223,7 +246,7 @@ export function KioskApp() {
       setBusy(false);
       const e = err as KioskError;
       if (e.code === "device") return unpair("This time clock was removed from the admin app.");
-      if (e.offline) { setOnline(false); return queueIt(type, sess, photo, station); }
+      if (e.offline) { setOnline(false); return queueIt(type, sess, photo, station, id); }
       if (e.code === "state" && e.body) {
         // Wrong action for the current state: explain and offer the one that makes sense.
         const status: ClockStatus = e.body.status ?? sess.who.status;
@@ -364,7 +387,7 @@ export function KioskApp() {
         <InfoSheet
           state={state} options={options} pending={pending} online={online} canUnpair={guarded && !!managerPin} guarded={guarded}
           idleMs={Math.max(idleMs, 20_000)}
-          onClose={closeInfo} onSync={sync}
+          onClose={closeInfo} onSync={() => sync(true)} onDeleted={() => setPending(queue.all().length)}
           onUnpair={async () => {
             // Revoke on the server first; only forget the pairing here once the server confirms.
             await request("POST", "/api/kiosk/unpair", { pin: managerPin }).catch((err: KioskError) => {
@@ -435,7 +458,7 @@ function TopBar({ state, online, pending, onInfo, onExitFullscreen }: { state: K
         {(!online || pending > 0) && (
           <span className={`flex items-center gap-1.5 rounded-full px-3 py-1.5 text-base font-semibold ${online ? "bg-stone-100 text-stone-700" : "bg-amber-100 text-amber-950"}`} data-testid="kiosk-offline">
             {!online && <WifiOff className="h-4 w-4" />}
-            {online ? `Sending ${pending}…` : pending ? `Offline · ${pending} saved` : "Offline"}
+            {online ? `${pending} to send` : pending ? `Offline · ${pending} saved` : "Offline"}
           </span>
         )}
         {fs.supported && (
@@ -688,12 +711,12 @@ function PairScreen({ notice, onPaired }: { notice: string | null; onPaired: () 
     setBusy(true); setError(null);
     try {
       const r = await request<{ token: string }>("POST", "/api/kiosk/pair", { code });
-      token.set(r.token);
-      queue.save([]);
+      await switchPairing(r.token);
       onPaired();
     } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
   };
   const apk = useAndroidAppDownload();
+  const unsent = queue.all();
   return (
     <Centered>
       {apk && <div className="fixed right-[calc(1rem+env(safe-area-inset-right))] top-[calc(0.75rem+env(safe-area-inset-top))] z-10"><AndroidAppButton url={apk} /></div>}
@@ -701,6 +724,7 @@ function PairScreen({ notice, onPaired }: { notice: string | null; onPaired: () 
         <h1 className="text-4xl font-display font-semibold tracking-[-0.02em] text-stone-950">Set up this time clock</h1>
         <p className="mt-3 text-lg text-stone-700">In the admin app, open <b className="font-semibold text-stone-900">Settings → Locations &amp; rules → Time clock</b>, add a device, then open its pairing link here or type its code.</p>
         {notice && <p className="mt-4 rounded-2xl bg-amber-50 px-4 py-3 text-amber-950 ring-2 ring-amber-200">{notice}</p>}
+        {unsent.length > 0 && <p className="mt-4 rounded-2xl bg-amber-50 px-4 py-3 text-amber-950 ring-2 ring-amber-200" data-testid="kiosk-unsent">{punchesOf(unsent, "unsent punch")} {unsent.length === 1 ? "is" : "are"} still on this tablet. Set it up for the same location to send {unsent.length === 1 ? "it" : "them"}.</p>}
         <form className="mt-8 space-y-4" onSubmit={(e) => { e.preventDefault(); if (code.trim().length >= 8) void submit(); }}>
           <input
             value={code}
@@ -736,17 +760,24 @@ function Splash({ online, onRetry }: { online: boolean; onRetry: () => void }) {
   );
 }
 
-function InfoSheet({ state, options, pending, online, canUnpair, guarded, idleMs, onClose, onSync, onUnpair, onForget }: {
+function InfoSheet({ state, options, pending, online, canUnpair, guarded, idleMs, onClose, onSync, onDeleted, onUnpair, onForget }: {
   state: KioskState; options: KioskOptions; pending: number; online: boolean; canUnpair: boolean; guarded: boolean; idleMs: number;
-  onClose: () => void; onSync: () => void; onUnpair: () => Promise<void>; onForget: () => void;
+  onClose: () => void; onSync: () => Promise<void>; onDeleted: () => void; onUnpair: () => Promise<void>; onForget: () => void;
 }) {
   // An unlocked sheet must not stay open for the next person who walks up.
   useIdle(idleMs, onClose);
   const [busy, setBusy] = useState(false);
   const [unpairError, setUnpairError] = useState<string | null>(null);
+  const elsewhere = queue.elsewhere(state.site.id);
+  /** What deleting the queue would cost, or "" when everything is sent. */
+  const unsentWarning = () => { const left = queue.all(); return left.length ? `${punchesOf(left, "punch")} not sent yet will be deleted, and managers won't see ${left.length === 1 ? "it" : "them"}. ` : ""; };
   const unpairNow = async () => {
-    if (!window.confirm(pending ? `${pending} punches have not been sent yet and will be lost. Unpair anyway?` : "Unpair this device? You'll need a new pairing code from the admin app.")) return;
     setBusy(true); setUnpairError(null);
+    // Send what's waiting first, so only punches that really can't be sent are at stake.
+    if (pending) await onSync().catch(() => undefined);
+    if (!token.get()) return;
+    const warning = unsentWarning();
+    if (!window.confirm(warning ? `${warning}Unpair anyway?` : "Unpair this device? You'll need a new pairing code from the admin app.")) { setBusy(false); return; }
     try { await onUnpair(); } catch (err) {
       const e = err as KioskError;
       setUnpairError(e.offline ? "No connection, so the server still has this device." : `The server didn't remove this device: ${e.message}`);
@@ -772,7 +803,7 @@ function InfoSheet({ state, options, pending, online, canUnpair, guarded, idleMs
         </dl>
         <p className="mt-3 text-base text-stone-600">These options are changed in the admin app: Settings → Locations &amp; rules → Time clock.</p>
         <div className="mt-6 grid gap-3">
-          {pending > 0 && <button onClick={onSync} className="kiosk-tap kiosk-primary rounded-2xl text-lg font-semibold transition active:scale-[0.99]">Send now</button>}
+          {pending > elsewhere.length && <button onClick={() => void onSync()} className="kiosk-tap kiosk-primary rounded-2xl text-lg font-semibold transition active:scale-[0.99]">Send now</button>}
           {!guarded && (
             <p className="rounded-2xl bg-amber-50 px-4 py-3 text-base font-medium text-amber-950 ring-2 ring-amber-300" role="status" data-testid="kiosk-no-manager-pin">
               No manager PIN is set, so anyone can open this screen and leave full screen. Unpairing is only possible from the admin app until a PIN is set: Settings → Locations &amp; rules → Time clock.
@@ -784,11 +815,14 @@ function InfoSheet({ state, options, pending, online, canUnpair, guarded, idleMs
           {canUnpair && <button onClick={() => void unpairNow()} disabled={busy} className="kiosk-tap rounded-2xl text-lg font-semibold text-red-700 ring-2 ring-red-300 transition active:bg-red-50 disabled:opacity-60">
             {busy ? "Unpairing…" : "Unpair this device"}
           </button>}
+          {canUnpair && elsewhere.length > 0 && <button onClick={() => { if (window.confirm(`Delete ${punchesOf(elsewhere, "punch")} from another location? Managers won't see ${elsewhere.length === 1 ? "it" : "them"}.`)) { elsewhere.forEach((p) => queue.remove(p.id)); onDeleted(); } }} className="kiosk-tap rounded-2xl text-lg font-semibold text-red-700 ring-2 ring-red-300 transition active:bg-red-50">
+            Delete punches from another location
+          </button>}
           {unpairError && (
             <div className="space-y-2 rounded-2xl bg-red-50 px-4 py-3 text-base text-red-900 ring-2 ring-red-200" role="alert">
               <p className="font-medium">{unpairError}</p>
               <p>This tablet is still paired. You can try again, or forget the pairing on this tablet only; then remove the device in the admin app (Settings → Locations &amp; rules → Time clock) so its old pairing stops working.</p>
-              <button onClick={() => { if (window.confirm("Forget the pairing on this tablet only? Punches not yet sent will be lost.")) onForget(); }} className="kiosk-tap h-12 w-full rounded-xl bg-white font-semibold text-red-700 ring-2 ring-red-200" data-testid="kiosk-forget-anyway">
+              <button onClick={() => { if (window.confirm(`${unsentWarning()}Forget the pairing on this tablet only?`)) onForget(); }} className="kiosk-tap h-12 w-full rounded-xl bg-white font-semibold text-red-700 ring-2 ring-red-200" data-testid="kiosk-forget-anyway">
                 Forget on this device anyway
               </button>
             </div>

@@ -13,7 +13,8 @@ import { punchesToShifts } from "../shared/punches";
 import {
   type AutoCloseConfig, buildWorkDays, dayFingerprint, detectIssues, groupShifts, nextLocalTime, openIssues, overtimeWatch, planAutoClose,
 } from "../shared/punchIssues";
-import { mergeChecklists, punchChecklist, timesheetChecklist } from "../shared/payrollChecklist";
+import { mergeChecklists, punchChecklist, timesheetChecklist, waitingIn } from "../shared/payrollChecklist";
+import type { FixRequest } from "../shared/kiosk";
 import { computePayroll } from "../shared/engine";
 import { DEFAULT_RULES } from "../shared/schema";
 import { instantToLocal } from "../shared/dates";
@@ -367,6 +368,45 @@ describe("pre-payroll checklist", () => {
     assert.deepEqual(punchChecklist([], { start: "2026-01-05", end: "2026-01-11" }), []);
   });
 
+  test("punches waiting on Live count in the period their shift started in, in the location's time zone", () => {
+    const ask = (id: string, type: FixRequest["type"], at: string, over: Partial<FixRequest> = {}): FixRequest => ({
+      id, employeeId: "e9", employeeName: "Nia Night", type, at, note: "", createdAt: "2026-02-20T12:00:00Z", deviceId: null,
+      status: "pending", decidedAt: null, decidedBy: null, reason: "", punchId: null, ...over,
+    });
+    const now = T("2026-02-20T12:00:00Z");
+    const first = { start: "2026-01-19", end: "2026-02-01" }, second = { start: "2026-02-02", end: "2026-02-15" };
+    const ids = (rs: FixRequest[], period: typeof first, punches: Punch[] = [], tz = NY) => waitingIn(rs, punches, period, tz, now).map((r) => r.id);
+    // 22:00 Sunday to 04:00 Monday in New York: one shift, in the period it started in.
+    const night = [ask("in", "in", "2026-02-02T03:00:00Z"), ask("out", "out", "2026-02-02T09:00:00Z")];
+    assert.deepEqual(ids(night, first), ["in", "out"]);
+    assert.deepEqual(ids(night, second), []);
+    // The clock-in was saved; only the clock-out waits.
+    const saved = [p("in", "2026-02-02T03:00:00Z", "e9", "Nia Night")];
+    assert.deepEqual(ids([night[1]], first, saved), ["out"]);
+    assert.deepEqual(ids([night[1]], second, saved), []);
+    // The same instant is another day in another time zone.
+    assert.deepEqual(ids([night[0]], first, [], "Europe/London"), []);
+    assert.deepEqual(ids([night[0]], second, [], "Europe/London"), ["in"]);
+    // A clock-out with no clock-in at all could belong to either day: shown in both periods rather than in neither.
+    assert.deepEqual([ids([night[1]], first), ids([night[1]], second)], [["out"], ["out"]]);
+    // Nor does an old shift nobody clocked out of claim a clock-out from days later.
+    assert.deepEqual(ids([ask("late", "out", "2026-02-05T22:00:00Z")], second, [p("in", "2026-01-30T15:00:00Z", "e9", "Nia Night")]), ["late"]);
+    // A day shift well inside one period stays there, and decided requests don't count.
+    assert.deepEqual(ids([ask("day", "in", "2026-02-05T15:00:00Z")], first), []);
+    assert.deepEqual(ids([ask("done", "in", "2026-01-22T15:00:00Z", { status: "declined" })], first), []);
+    // A wrong tablet clock can't hide a punch: one ahead counts from when it arrived, one far behind counts there too.
+    const arrived = { createdAt: "2026-01-28T15:00:00Z", queuedId: "q", refused: "" };
+    assert.deepEqual(ids([ask("ahead", "in", "2027-05-01T15:00:00Z", arrived)], first), ["ahead"]);
+    assert.deepEqual(ids([ask("behind", "in", "2015-01-01T15:00:00Z", arrived)], first), ["behind"]);
+
+    const item = punchChecklist([], first, [], waitingIn(night, [], first, NY, now))[0];
+    assert.equal(item.id, "waiting");
+    assert.equal(item.severity, "fix");
+    assert.equal(item.title, "2 punches are waiting on Live");
+    assert.equal(item.href, "/live");
+    assert.deepEqual(item.names, ["Nia Night"]);
+  });
+
   test("timesheet lines replace the saved-rate check", () => {
     const result = computePayroll({
       shifts: [{ id: "s1", employee: "Ana Ruiz", date: "2026-01-05", start: 13 * 60, end: 14 * 60, breakMinutes: 0, role: "", source: "kiosk", note: "" }],
@@ -472,6 +512,20 @@ describe("server", () => {
     assert.deepEqual(again.body.closed, []);
     const { runAutoClose } = await import("../server/timeclock");
     assert.deepEqual(await Promise.all([runAutoClose(), runAutoClose()]).then((r) => r.flat()), []);
+  });
+
+  test("the automatic clock-out count is each location's own, on its page and in live updates", async () => {
+    const { onLiveEvent } = await import("../server/live");
+    const site2 = (await call("POST", "/api/sites", { name: "Uptown", timeSource: "kiosk", rules: { timezone: "UTC" } })).body.id;
+    const zed = (await call("POST", `/api/sites/${site2}/employees`, { name: "Zed Two" })).body.id;
+    await call("POST", `/api/sites/${site2}/punches`, { employeeId: zed, type: "in", at: ago(40), note: "t" });
+    const events: any[] = [];
+    const stop = onLiveEvent((e) => { if (e.type === "timeclock") events.push(e); });
+    assert.equal((await call("PUT", `/api/sites/${site2}/timeclock/auto-close`, { cutoffMinutes: null, maxShiftHours: 5 })).body.closed, 1);
+    stop();
+    assert.equal((await call("GET", `/api/sites/${site2}/timeclock/auto-close`)).body.lastRun.closed, 1);
+    assert.equal((await call("GET", `/api/sites/${siteId}/timeclock/auto-close`)).body.lastRun.closed, 0, "nothing about the other location");
+    assert.deepEqual(events, [{ type: "timeclock", action: "auto_closed", siteId: site2, count: 1 }]);
   });
 
   test("review lists the auto-closed shift; fixing it through the punch edit keeps the flag and resolves it", async () => {

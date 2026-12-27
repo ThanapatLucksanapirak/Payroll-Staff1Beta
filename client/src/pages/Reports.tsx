@@ -1,14 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
-import { csvCell } from "@shared/csvSafe";
 import { Link, useLocation } from "wouter";
 import { useQueries, useQuery } from "@tanstack/react-query";
 import { AlertTriangle, ArrowDownRight, ArrowUpRight, BarChart3, Download, Loader2, Users } from "lucide-react";
 import type { TimesheetDoc, TimesheetSummary } from "@shared/schema";
-import { computePayroll, employeeKey } from "@shared/engine";
 import { addDays, todayISO } from "@shared/dates";
 import { useApp } from "@/context/AppData";
 import { api, errorMessage } from "@/lib/api";
 import { downloadBlob } from "@/lib/doc";
+import { employeeTotals, employeeTotalsCsv } from "@/lib/employeeReport";
 import { SiteDot } from "@/components/AppShell";
 import { BarChart, BarList } from "@/components/charts/BarChart";
 import { Page, PageHeader, SectionLabel } from "@/components/ui/page";
@@ -261,22 +260,7 @@ function EmployeeBreakdown({ timesheets }: { timesheets: TimesheetSummary[] }) {
   const loading = docs.some((d) => d.isLoading);
   const failed = docs.filter((d) => d.error).length;
 
-  const rows = useMemo(() => {
-    const m = new Map<string, { name: string; sheets: number; fullDays: number; halfDays: number; flagged: number; hours: number; total: number }>();
-    for (const q of docs) {
-      const d = q.data?.doc;
-      if (!d) continue;
-      const r = computePayroll({ shifts: d.shifts, employees: d.employees, manualEmployees: d.manualEmployees, categories: app.categories, rules: d.rules });
-      for (const e of r.employees) {
-        if (e.excluded) continue;
-        const k = employeeKey(e.name);
-        const row = m.get(k) ?? { name: e.name, sheets: 0, fullDays: 0, halfDays: 0, flagged: 0, hours: 0, total: 0 };
-        row.sheets++; row.fullDays += e.fullDays; row.halfDays += e.halfDays; row.flagged += e.flaggedDays; row.hours += e.hoursWorked; row.total += e.totalPay;
-        m.set(k, row);
-      }
-    }
-    return [...m.values()].sort((a, b) => b.total - a.total);
-  }, [docs, app.categories]);
+  const { rows, total: grand } = useMemo(() => employeeTotals(docs.flatMap((q) => q.data?.doc ?? []), app.categories), [docs, app.categories]);
 
   const toggle = (id: string) => {
     const s = new Set(selected);
@@ -286,12 +270,9 @@ function EmployeeBreakdown({ timesheets }: { timesheets: TimesheetSummary[] }) {
   };
   const run = () => setLoaded(sorted.filter((t) => selected.has(t.id)).map((t) => t.id));
   const dirty = loaded.length !== selected.size || loaded.some((id) => !selected.has(id));
-  const grand = rows.reduce((s, r) => s + r.total, 0);
 
   const exportCsv = () => {
-    const lines = [["Employee", "Timesheets", "Full days", "Half days", "Flagged days", "Hours", "Total pay"].join(",")];
-    for (const r of rows) lines.push([r.name, r.sheets, r.fullDays, r.halfDays, r.flagged, Math.round(r.hours * 100) / 100, r.total.toFixed(2)].map(csvCell).join(","));
-    downloadBlob(lines.join("\n"), `employees_${new Date().toISOString().slice(0, 10)}.csv`, "text/csv");
+    downloadBlob(employeeTotalsCsv(rows), `employees_${new Date().toISOString().slice(0, 10)}.csv`, "text/csv");
   };
 
   return (
@@ -329,7 +310,7 @@ function EmployeeBreakdown({ timesheets }: { timesheets: TimesheetSummary[] }) {
 
         <div className="min-w-0 overflow-hidden rounded-xl border border-card-border bg-card shadow-card">
           {!loaded.length ? (
-            <EmptyState compact icon={Users} title="Combine timesheets to compare people" description="Pick timesheets on the left, then Combine. Pay is recalculated with today's categories." />
+            <EmptyState compact icon={Users} title="Combine timesheets to compare people" description="Pick timesheets on the left, then Combine. Finalized timesheets show what was paid; drafts use today's rates." />
           ) : loading && !rows.length ? (
             <div className="space-y-2 p-4">{[0, 1, 2, 3].map((i) => <Skeleton key={i} className="h-8" />)}</div>
           ) : (

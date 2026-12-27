@@ -81,6 +81,10 @@ function sanitizeFix(r: any): FixRequest | null {
     createdAt: String(r.createdAt ?? new Date(0).toISOString()), deviceId: r.deviceId ?? null,
     status: r.status === "approved" || r.status === "declined" ? r.status : "pending",
     decidedAt: r.decidedAt ?? null, decidedBy: r.decidedBy ?? null, reason: String(r.reason ?? ""), punchId: r.punchId ?? null,
+    ...(typeof r.queuedId === "string" ? { queuedId: r.queuedId, refused: String(r.refused ?? "") } : {}),
+    ...(r.unverified === true ? { unverified: true } : {}),
+    ...(typeof r.givenTo?.id === "string" ? { givenTo: { id: r.givenTo.id, name: String(r.givenTo.name ?? "") } } : {}),
+    ...(Array.isArray(r.folded) ? { folded: r.folded.filter((x: any) => x && typeof x.id === "string"), foldedCount: Number(r.foldedCount) || r.folded.length, foldedUntil: String(r.foldedUntil ?? r.createdAt) } : {}),
   };
 }
 

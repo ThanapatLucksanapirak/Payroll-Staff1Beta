@@ -30,14 +30,14 @@ import { ytdStatementMap, ytdTotals } from "@shared/payExtras";
 import { employeeKey } from "@shared/engine";
 import {
   type LockPolicy, type LockState, type PortalSettings, PORTAL_COOKIE, PORTAL_COOKIE_PATH, PORTAL_SESSION_HOURS,
-  approvedTimeOffFor, checkTimeOffRequest, employeeSummaryFor, isEmployee, lockRemaining, matchName, portalDays, portalKey,
+  approvedTimeOffFor, checkTimeOffRequest, employeeSummaryFor, isEmployee, lockRemaining, matchName, paidName, portalDays, portalKey,
   portalRevokedKey, portalSettingsSchema, publishedShiftsFor, recordAttempt, statementResult, visibleTimeOff,
 } from "@shared/portal";
 import { payPeriod } from "../client/src/lib/periods";
 import { getAuthSecret } from "./config";
 import { db } from "./db";
 import * as settings from "./settings";
-import { type StoredEmployee, PIN_RE, findByPin, getEmployee, listEmployees } from "./employees";
+import { type StoredEmployee, PIN_RE, everyone, findByPin, getEmployee, listEmployees } from "./employees";
 import { acquireArrival } from "./kiosk";
 import { getApprovals } from "./timeclock";
 import { getTimeOff, shiftsBetween, updateTimeOff } from "./schedule";
@@ -276,6 +276,7 @@ export function registerPortalRoutes(app: Express) {
     const now = Date.now();
     const period = payPeriod(site.rules, offset, todayISO(tz));
     const r = localRange(addDays(period.start, -1), addDays(period.end, 2), tz);
+    const people = await everyone(site.id);
     const [punches, approvals, prefs, finalized] = await Promise.all([
       (await db()).listPunches({ siteId: site.id, employeeId: employee.id, from: r.from, to: r.to, limit: 5000 }),
       getApprovals(site.id), settings.getPrefs(), finalizedFor(site.id),
@@ -296,7 +297,8 @@ export function registerPortalRoutes(app: Express) {
       // Square or a spreadsheet, which the time clock never saw, so the page isn't left at zero.
       timesheets: finalized.flatMap((t) => {
         if (!t.periodStart || !t.periodEnd || t.periodEnd < period.start || t.periodStart > period.end) return [];
-        const e = employeeSummaryFor(t.result, employee.name);
+        const name = paidName(t.result, t, employee, people);
+        const e = name && employeeSummaryFor(t.result, name);
         if (!e) return [];
         // Only the days inside the period being viewed: a sheet can straddle two pay periods.
         const inside = e.days.filter((day) => !day.cancelled && day.date >= period.start && day.date <= period.end);
@@ -311,8 +313,10 @@ export function registerPortalRoutes(app: Express) {
   app.get("/api/portal/statements", h(async (_req, res) => {
     const { site, employee } = pctx(res);
     const list = await finalizedFor(site.id);
+    const people = await everyone(site.id);
     const out = list.flatMap((t) => {
-      const e = employeeSummaryFor(t.result, employee.name);
+      const name = paidName(t.result, t, employee, people);
+      const e = name && employeeSummaryFor(t.result, name);
       return e ? [{ id: t.id, label: t.label, periodStart: t.periodStart, periodEnd: t.periodEnd, totalPay: e.totalPay, isNetPay: e.isNetPay, minutes: Math.round(e.hoursWorked * 60) }] : [];
     });
     res.json(out.sort((a, b) => b.periodEnd.localeCompare(a.periodEnd)));
@@ -323,15 +327,21 @@ export function registerPortalRoutes(app: Express) {
     const id = String(req.params.id);
     const list = await finalizedFor(site.id);
     const t = list.find((x) => x.id === id);
-    const result = t ? statementResult(t.result, employee.name) : null;
+    const people = await everyone(site.id);
+    /** Their own part of a timesheet, under whichever name it was paid. */
+    const mine = (x: (typeof list)[number]) => { const name = paidName(x.result, x, employee, people); return name ? statementResult(x.result, name) : null; };
+    const result = t ? mine(t) : null;
     if (!t || !result) return res.status(404).json({ error: "Statement not found." });
     // Year to date for this person only: earlier finalized periods of the same year, plus this one.
+    // Earlier periods may be under a former name: count them under the name on this statement.
     const year = t.periodEnd.slice(0, 4);
+    const paidAs = result.employees[0].name;
     const earlier = list
       .filter((x) => x.id !== t.id && x.periodEnd.slice(0, 4) === year && x.periodEnd <= t.periodEnd)
-      .map((x) => statementResult(x.result, employee.name))
-      .filter((x): x is NonNullable<typeof x> => !!x);
-    const k = employeeKey(employee.name);
+      .map(mine)
+      .filter((x): x is NonNullable<typeof x> => !!x)
+      .map((x) => ({ ...x, employees: x.employees.map((e) => ({ ...e, name: paidAs })) }));
+    const k = employeeKey(paidAs);
     const ytdAll = ytdStatementMap(ytdTotals(earlier), result);
     const prefs = await settings.getPrefs();
     res.json({

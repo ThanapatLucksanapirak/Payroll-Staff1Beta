@@ -1,4 +1,5 @@
 import { QueryClient } from "@tanstack/react-query";
+import { PAY_HIDDEN } from "@/components/pay/hiddenPay";
 import { safeStorage } from "./storage";
 
 // The API is always served from the same origin as the app.
@@ -101,7 +102,10 @@ export async function apiRequest(method: string, url: string, data?: unknown, op
 export async function api<T = any>(method: string, url: string, data?: unknown, opts?: Opts): Promise<T> {
   const res = await apiRequest(method, url, data, opts);
   const text = await res.text();
-  return (text ? JSON.parse(text) : null) as T;
+  const json = text ? JSON.parse(text) : null;
+  // The server marks a timesheet it sent with hidden amounts; the header says so too (all an older server sends).
+  if (res.headers.get("X-Pay-Hidden") === "1" && json?.doc) json.doc[PAY_HIDDEN] = true;
+  return json as T;
 }
 
 export function errorMessage(err: unknown): string {

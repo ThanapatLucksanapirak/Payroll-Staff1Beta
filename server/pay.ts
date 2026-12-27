@@ -14,6 +14,7 @@ import { isISODate } from "@shared/dates";
 import { type AnalysisResult, type EmployeeConfig, type TimesheetDoc, employeeConfigSchema, timesheetDocSchema } from "@shared/schema";
 import { computePayroll, employeeKey, normalizeName } from "@shared/engine";
 import { docToMeta, rowToDoc } from "@shared/legacy";
+import { type SheetRef, ownerOf } from "@shared/portal";
 import {
   type Advance, type PayContext, type PaySettings, type RateHistoryEntry, accountsSchema, advanceBalance, advanceInputSchema, advanceSchedules, advanceSchema,
   cashConfigSchema, commitRepayments, rateSegmentSchema, computeTimesheet, explicitRates, holidaySchema, paySettingsSchema, recordRateChange, recurringItemSchema, repaymentLines,
@@ -26,6 +27,7 @@ import { currentUser } from "./auth";
 import { actorOf, audit } from "./audit";
 import { canAccessSite } from "./users";
 import { clearPublished, getPublishedMap } from "./publish";
+import { currentNames, everyone, formerNameProblem, noteLateNames, refuseFormerNames } from "./employees";
 
 type Next = NextFunction;
 const g = (fn: (req: Request, res: Response, next: Next) => Promise<unknown>) => (req: Request, res: Response, next: Next) => { fn(req, res, next).catch(next); };
@@ -47,6 +49,28 @@ function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   const run = prev.catch(() => undefined).then(fn);
   locks.set(key, run.catch(() => undefined));
   return run;
+}
+
+const NAMES = (siteId: string) => `names:${siteId}`;
+/** For a rename: no timesheet is being finalized at the location, and nobody changes its pay records meanwhile. */
+export function whilePayIsStill<T>(siteId: string, fn: () => Promise<T>): Promise<T> {
+  return [NAMES(siteId), PAY_KEYS.settings(siteId), PAY_KEYS.advances(siteId), PAY_KEYS.rates(siteId)].reduceRight((run, key) => () => withLock(key, run), fn)();
+}
+
+/** A finalize that never answers stops holding up the next one (and renames) after this long. */
+const FINALIZE_MS = 60_000;
+/**
+ * Finalize from the first read to the answer, repayments included, one at a time at a
+ * location and never during a rename: names and pay records are read in several steps.
+ */
+function finalizing(siteId: string, res: Response, run: () => Promise<unknown>): Promise<void> {
+  return withLock(NAMES(siteId), () => new Promise<void>((done, fail) => {
+    const timer = setTimeout(done, FINALIZE_MS);
+    timer.unref();
+    const json = res.json.bind(res);
+    res.json = ((body: unknown) => { clearTimeout(timer); done(); return json(body); }) as Response["json"];
+    run().catch(fail);
+  }));
 }
 
 async function readJson(key: string): Promise<unknown> {
@@ -80,14 +104,25 @@ export async function getRateHistory(siteId: string): Promise<Record<string, Rat
 }
 
 export async function payContext(siteId: string, timesheetId?: string): Promise<PayContext> {
-  const [s, advances, rates] = await Promise.all([getPaySettings(siteId), getAdvances(siteId), getRateHistory(siteId)]);
-  return {
+  const [s, advances, rates, people] = await Promise.all([getPaySettings(siteId), getAdvances(siteId), getRateHistory(siteId), timesheetId ? everyone(siteId) : []]);
+  const ctx: PayContext = {
     holidays: s.holidays,
     recurring: s.recurring,
     advances: advanceSchedules(advances, timesheetId),
     rates: Object.fromEntries(Object.entries(rates).filter(([, v]) => v.history.length).map(([k, v]) => [k, v.history])),
     tipPoints: s.tipPoints,
   };
+  // A tab that was open during a rename still has the old name. It gets the same records
+  // under that name, so it shows what will be locked. (A timesheet with both can't be finalized.)
+  for (const p of people) for (const was of p.formerNames ?? []) {
+    if (!p.formerSheets?.[employeeKey(was)]?.includes(timesheetId!)) continue;
+    const mine = (x: { employee: string }) => employeeKey(x.employee) === employeeKey(p.name);
+    ctx.recurring = [...ctx.recurring, ...s.recurring.filter(mine).map((r) => ({ ...r, employee: was }))];
+    ctx.advances = [...ctx.advances, ...ctx.advances.filter(mine).map((a) => ({ ...a, employee: was }))];
+    const history = ctx.rates[employeeKey(p.name)];
+    if (history) ctx.rates[employeeKey(was)] = history;
+  }
+  return ctx;
 }
 
 // ── Timesheet helpers ───────────────────────────────────────────────────────
@@ -98,6 +133,13 @@ async function docOf(row: TimesheetRow): Promise<TimesheetDoc> {
 }
 
 const isFinal = (row: TimesheetRow | null) => row?.meta_json?.status === "final";
+const refOf = (row: TimesheetRow): SheetRef => ({ id: row.id, createdAt: row.created_at });
+
+/** Why this can't be finalized yet: someone in it is paid under a name they no longer have (null: it can). */
+async function nameProblem(doc: TimesheetDoc, ref: SheetRef | null): Promise<string | null> {
+  const r = computePayroll({ shifts: doc.shifts, employees: doc.employees, manualEmployees: doc.manualEmployees, categories: await settings.getCategories(), rules: doc.rules });
+  return formerNameProblem(doc.siteId, ref, r.employees.filter((e) => !e.excluded).map((e) => e.name));
+}
 
 /** Sync a timesheet's extras with the location (as the workspace does) before it is finalized. */
 async function syncForFinal(doc: TimesheetDoc, id: string | undefined): Promise<TimesheetDoc> {
@@ -126,6 +168,15 @@ async function reverseFinal(id: string, siteId: string) {
     const next = reverseRepayments(list, id);
     if (next.some((a, i) => a !== list[i])) await writeJson(PAY_KEYS.advances(siteId), next);
   });
+}
+
+/** Record the repayments of a timesheet that is final now. A database hiccup gets two more tries: doing it again changes nothing. */
+async function commitSurely(id: string) {
+  for (const wait of [250, 1000]) {
+    try { return await commitFinal(id); } catch (err: any) { console.error(`[pay] recording advance repayments failed, trying again: ${err?.message ?? err}`); }
+    await new Promise((r) => setTimeout(r, wait));
+  }
+  await commitFinal(id);
 }
 
 /** Run `fn` after the route succeeded, before its response is sent. */
@@ -160,13 +211,34 @@ export async function finalizedFor(siteId: string, excludeId?: string, opts: { p
   const def = await settings.defaultSiteId();
   const published = opts.publishedOnly ? await getPublishedMap() : null;
   const list = (await store.listTimesheets()).filter((t) => !t.deletedAt && t.status === "final" && (t.siteId ?? def) === siteId && t.id !== excludeId && (!published || !!published[t.id]));
-  const out: { id: string; label: string; periodStart: string; periodEnd: string; result: AnalysisResult }[] = [];
+  const out: { id: string; createdAt: string; label: string; periodStart: string; periodEnd: string; result: AnalysisResult }[] = [];
   for (const t of list) {
     const r = await resultOf(t.id, t.updatedAt);
     if (!r) continue;
-    out.push({ id: t.id, label: r.doc.label || r.doc.filename || "Timesheet", periodStart: r.result.periodStart || r.doc.periodStart, periodEnd: r.result.periodEnd || r.doc.periodEnd || t.createdAt.slice(0, 10), result: r.result });
+    out.push({ id: t.id, createdAt: t.createdAt, label: r.doc.label || r.doc.filename || "Timesheet", periodStart: r.result.periodStart || r.doc.periodStart, periodEnd: r.result.periodEnd || r.doc.periodEnd || t.createdAt.slice(0, 10), result: r.result });
   }
   return out;
+}
+
+/**
+ * Finalized results with each person under one name, for adding up and comparing: the name
+ * they have on the timesheet `like` (the one being printed), or else the name they have now.
+ */
+async function underOneName(siteId: string, list: Awaited<ReturnType<typeof finalizedFor>>, like?: string): Promise<AnalysisResult[]> {
+  const people = await everyone(siteId);
+  const row = like ? await (await db()).getTimesheet(like) : null;
+  const as = new Map<string, string>();
+  if (row) {
+    const doc = isFinal(row) ? await docOf(row) : await currentNames(await docOf(row), refOf(row));
+    for (const n of [...doc.shifts.map((s) => s.employee), ...doc.manualEmployees.map((m) => m.name)]) {
+      const o = ownerOf(n, refOf(row), people);
+      if (o?.sure) as.set(o.person.id, n);
+    }
+  }
+  return list.map((t) => ({ ...t.result, employees: t.result.employees.map((e) => {
+    const o = ownerOf(e.name, t, people);
+    return o?.sure ? { ...e, name: as.get(o.person.id) ?? o.person.name } : e;
+  }) }));
 }
 
 // ── Routes ───────────────────────────────────────────────────────────────────
@@ -174,51 +246,77 @@ export function registerPayRoutes(app: Express, deps: { rowFromDoc: (doc: Timesh
   // ── Lock: finalized timesheets are read-only ──────────────────────────────
   app.put("/api/timesheets/:id", g(async (req, res, next) => {
     const id = String(req.params.id);
-    const row = await (await db()).getTimesheet(id);
-    if (!row || row.meta_json?.deletedAt) return next();
-    if (isFinal(row)) return res.status(409).json({ error: LOCKED_MESSAGE, locked: true });
     const parsed = timesheetDocSchema.safeParse(req.body?.doc);
-    if (parsed.success && parsed.data.status === "final") {
-      // Finalizing by saving: snapshot the extras, then commit the repayments.
-      req.body.doc = await syncForFinal(parsed.data, id);
-      beforeSuccessResponse(res, () => commitFinal(id));
-    }
-    next();
+    const closing = parsed.success && parsed.data.status === "final" ? parsed.data : null;
+    const first = await (await db()).getTimesheet(id);
+    if (parsed.success && first && !isFinal(first)) await noteLateNames(parsed.data, first, () => docOf(first));
+    const run = async () => {
+      const row = closing ? await (await db()).getTimesheet(id) : first;
+      if (!row || row.meta_json?.deletedAt) return next();
+      if (isFinal(row)) return res.status(409).json({ error: LOCKED_MESSAGE, locked: true });
+      if (closing) {
+        const doc = await currentNames(closing, refOf(row));
+        const problem = await nameProblem(doc, refOf(row));
+        if (problem) {
+          // Save what was typed as a draft, and say why it isn't final.
+          req.body.doc = { ...closing, status: "draft" };
+          const json = res.json.bind(res);
+          res.json = ((body: unknown) => (res.statusCode >= 400 ? json(body) : (res.status(409), json({ error: `Not finalized, but saved as a draft. ${problem}`, code: "former_name", locked: true })))) as Response["json"];
+          return next();
+        }
+        // Finalizing by saving: snapshot the extras, then commit the repayments.
+        req.body.doc = await syncForFinal(doc, id);
+        beforeSuccessResponse(res, () => commitSurely(id));
+      }
+      next();
+    };
+    await (closing ? finalizing(closing.siteId, res, run) : run());
   }));
 
   // Created already final (an API client or an import of a finalized sheet): take the
   // same pay snapshot and record the same advance repayments as finalizing a draft.
   app.post("/api/timesheets", g(async (req, res, next) => {
     const parsed = timesheetDocSchema.safeParse(req.body?.doc);
-    if (parsed.success && parsed.data.status === "final") {
-      req.body.doc = await syncForFinal(parsed.data, undefined);
+    if (!parsed.success || parsed.data.status !== "final") return next();
+    const doc = parsed.data;
+    await finalizing(doc.siteId, res, async () => {
+      const problem = await nameProblem(doc, null);
+      if (problem) return res.status(409).json({ error: `Not finalized. ${problem}`, code: "former_name" });
+      req.body.doc = await syncForFinal(doc, undefined);
       const json = res.json.bind(res);
       res.json = ((body: any) => {
         if (res.statusCode >= 400 || !body?.id) return json(body);
-        commitFinal(String(body.id)).catch((err) => console.error("[pay] could not record advance repayments:", err)).finally(() => json(body));
+        commitSurely(String(body.id)).catch((err) => console.error("[pay] could not record advance repayments:", err)).finally(() => json(body));
         return res;
       }) as Response["json"];
-    }
-    next();
+      next();
+    });
   }));
 
   app.patch("/api/timesheets/:id", g(async (req, res, next) => {
     const id = String(req.params.id);
     const store = await db();
-    const row = await store.getTimesheet(id);
-    if (!row || row.meta_json?.deletedAt) return next();
     const body = req.body ?? {};
-    if (isFinal(row)) {
-      if (body.status === "draft") return res.status(409).json({ error: "This timesheet is finalized. Only an owner can reopen it, with a reason.", locked: true });
-      if (body.siteId !== undefined && body.siteId !== (row.site_id ?? undefined)) return res.status(409).json({ error: "Finalized timesheets can't be moved. An owner can reopen it first.", locked: true });
-      return next(); // renaming is still allowed
-    }
-    if (body.status === "final") {
-      const doc = await syncForFinal(await docOf(row), id);
-      await store.updateTimesheet(id, await deps.rowFromDoc(doc));
-      beforeSuccessResponse(res, () => commitFinal(id));
-    }
-    next();
+    const run = async () => {
+      const row = await store.getTimesheet(id);
+      if (!row || row.meta_json?.deletedAt) return next();
+      if (isFinal(row)) {
+        if (body.status === "draft") return res.status(409).json({ error: "This timesheet is finalized. Only an owner can reopen it, with a reason.", locked: true });
+        if (body.siteId !== undefined && body.siteId !== (row.site_id ?? undefined)) return res.status(409).json({ error: "Finalized timesheets can't be moved. An owner can reopen it first.", locked: true });
+        return next(); // renaming is still allowed
+      }
+      if (body.status === "final") {
+        const named = await currentNames(await docOf(row), refOf(row));
+        const problem = await nameProblem(named, refOf(row));
+        if (problem) return res.status(409).json({ error: `Not finalized. ${problem}`, code: "former_name" });
+        const doc = await syncForFinal(named, id);
+        await store.updateTimesheet(id, await deps.rowFromDoc(doc));
+        beforeSuccessResponse(res, () => commitSurely(id));
+      }
+      next();
+    };
+    const row = body.status === "final" ? await store.getTimesheet(id) : null;
+    await (row ? finalizing((await docOf(row)).siteId, res, run) : run());
   }));
 
   app.delete("/api/timesheets/:id", g(async (req, res, next) => {
@@ -260,7 +358,8 @@ export function registerPayRoutes(app: Express, deps: { rowFromDoc: (doc: Timesh
     const publishedOnly = currentUser(res)?.role === "accountant";
     const prev = (await finalizedFor(doc.siteId, id, { publishedOnly })).filter((t) => t.periodEnd && t.periodEnd < start).sort((a, b) => b.periodEnd.localeCompare(a.periodEnd))[0];
     if (!prev) return res.json(null);
-    res.json({ id: prev.id, label: prev.label, periodStart: prev.periodStart, periodEnd: prev.periodEnd, ...snapshotOf(prev.result) });
+    const [result] = await underOneName(doc.siteId, [prev], id);
+    res.json({ id: prev.id, label: prev.label, periodStart: prev.periodStart, periodEnd: prev.periodEnd, ...snapshotOf(result) });
   }));
 
   // ── Location pay settings ───────────────────────────────────────────────
@@ -298,7 +397,10 @@ export function registerPayRoutes(app: Express, deps: { rowFromDoc: (doc: Timesh
       for (const h of patch.holidays) { if (dates.has(h.date)) return res.status(400).json({ error: `Two holidays on ${h.date}. Keep one per day.` }); dates.add(h.date); }
     }
     const next = await withLock(PAY_KEYS.settings(site.id), async () => {
-      const merged = paySettingsSchema.parse({ ...(await getPaySettings(site.id)), ...patch });
+      const now = await getPaySettings(site.id);
+      const kept = new Set(now.recurring.map((r) => `${r.id}|${employeeKey(r.employee)}`));
+      await refuseFormerNames(site.id, (patch.recurring ?? []).filter((r) => !kept.has(`${r.id}|${employeeKey(r.employee)}`)).map((r) => r.employee));
+      const merged = paySettingsSchema.parse({ ...now, ...patch });
       await writeJson(PAY_KEYS.settings(site.id), merged);
       return merged;
     });
@@ -330,7 +432,10 @@ export function registerPayRoutes(app: Express, deps: { rowFromDoc: (doc: Timesh
       ...input, employee: normalizeName(input.employee), id: `adv_${randomUUID().slice(0, 10)}`, createdAt: new Date().toISOString(),
       createdBy: user.displayName || user.username, repayments: [],
     });
-    await withLock(PAY_KEYS.advances(site.id), async () => writeJson(PAY_KEYS.advances(site.id), [...(await getAdvances(site.id)), adv]));
+    await withLock(PAY_KEYS.advances(site.id), async () => {
+      await refuseFormerNames(site.id, [adv.employee]);
+      await writeJson(PAY_KEYS.advances(site.id), [...(await getAdvances(site.id)), adv]);
+    });
     audit({ ...actorOf(req, res), action: "pay.advance.create", target: `site:${site.id}`, detail: `${adv.employee} · ${adv.amount.toFixed(2)} on ${adv.date}` });
     res.json(withBalance(adv));
   }));
@@ -386,6 +491,7 @@ export function registerPayRoutes(app: Express, deps: { rowFromDoc: (doc: Timesh
     const body = z.object({ effectiveFrom: iso.or(z.literal("")).default(""), entries: z.array(employeeConfigSchema).max(2000) }).parse(req.body ?? {});
     const categories = await settings.getCategories();
     const result = await withLock(PAY_KEYS.rates(site.id), async () => {
+      await refuseFormerNames(site.id, body.entries.map((e) => e.name));
       const profile = await settings.getWageProfile(site.id);
       const byKey = new Map<string, EmployeeConfig>(profile.map((e) => [employeeKey(e.name), e]));
       const hist = await getRateHistory(site.id);
@@ -416,6 +522,6 @@ export function registerPayRoutes(app: Express, deps: { rowFromDoc: (doc: Timesh
     const q = z.object({ year: z.coerce.number().int().min(2000).max(2100).optional(), excludeId: z.string().max(64).optional() }).parse(req.query);
     const year = q.year ?? new Date().getFullYear();
     const list = (await finalizedFor(site.id, q.excludeId, { publishedOnly: user.role === "accountant" })).filter((t) => t.periodEnd.slice(0, 4) === String(year));
-    res.json({ year, timesheets: list.length, rows: ytdTotals(list.map((t) => t.result)) });
+    res.json({ year, timesheets: list.length, rows: ytdTotals(await underOneName(site.id, list, q.excludeId)) });
   }));
 }

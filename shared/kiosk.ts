@@ -2,7 +2,7 @@
 // action makes sense now (and what to suggest instead), today's hours and
 // breaks, break reminders, per-device options, shift notes and fix requests.
 // Everything here is pure so it can be unit tested.
-import { type ClockStatus, type Punch, type PunchType, PUNCH_TYPES, STALE_SHIFT_HOURS, byTime, clockState, transitionCode } from "./punches";
+import { type ClockStatus, type Punch, type PunchType, PUNCH_LABELS, PUNCH_TYPES, STALE_SHIFT_HOURS, byTime, clockState, transitionCode } from "./punches";
 import { FACE_RETENTION_DEFAULT_DAYS, normalizeFaceRetention } from "./face";
 
 // ── Wrong-action guard ───────────────────────────────────────────────────────
@@ -240,6 +240,30 @@ export interface FixRequest {
   reason: string;
   /** The punch created on approval. */
   punchId: string | null;
+  /** Set for a punch saved on the tablet while offline that couldn't be accepted: the tablet's id for it. */
+  queuedId?: string;
+  /** Why that punch couldn't be accepted, in plain words. */
+  refused?: string;
+  /** That punch came with a wrong PIN (or one that can't be checked): nobody proved who made it. */
+  unverified?: boolean;
+  /** Who the manager approved it for, when the person it came from was no longer on the employee list. */
+  givenTo?: { id: string; name: string };
+  /**
+   * Set on the one request that stands for all the wrong-PIN punches that came while the
+   * list was full. `at` is the earliest of them and `foldedUntil` when the last one arrived;
+   * `foldedCount` counts them all, `folded` keeps the first MAX_FOLDED.
+   */
+  folded?: { id: string; name: string; type: PunchType; at: string }[];
+  foldedCount?: number;
+  foldedUntil?: string;
+}
+
+/** A request as Live gets it. */
+export interface FixRequestView extends FixRequest {
+  /** The person's name now, when they've been renamed since. */
+  nameNow?: string;
+  /** They're no longer on the employee list, so the manager chooses who it's for; one exact name match is suggested. */
+  choose?: { preselect: string | null };
 }
 
 /** How far back an employee can ask for a fix from the kiosk. */
@@ -269,6 +293,21 @@ export const FIX_TYPE_LABELS: Record<PunchType, string> = {
   break_end: "Forgot to end a break",
   out: "Forgot to clock out",
 };
+
+/** What a request is about: "Forgot to clock in", or "Clock in" for a punch saved offline that couldn't be accepted. */
+export const fixLabel = (r: Pick<FixRequest, "type" | "queuedId">): string => (r.queuedId ? PUNCH_LABELS : FIX_TYPE_LABELS)[r.type] ?? r.type;
+
+/**
+ * How many punches with a wrong PIN can wait in one location's list. Past this they
+ * share one request, so nobody can bury a manager in them by typing wrong PINs.
+ * Punches with the right PIN have no limit.
+ */
+export const MAX_UNVERIFIED_WAITING = 100;
+export const MAX_FOLDED = 500;
+
+/** The note kept on a punch added from a request, unless the manager writes another. */
+export const fixNote = (r: Pick<FixRequest, "note" | "queuedId" | "refused">): string =>
+  r.queuedId ? `Saved offline on the tablet. ${r.refused ?? ""}`.trim() : `Fix request from the kiosk${r.note ? `: ${r.note}` : ""}`;
 
 export const isPunchType = (t: unknown): t is PunchType => PUNCH_TYPES.includes(t as PunchType);
 

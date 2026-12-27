@@ -48,9 +48,17 @@ export function NewTimesheetProvider({ children }: { children: ReactNode }) {
     }
     const addMissing = async () => {
       try {
-        const res = await api<{ created: unknown[]; skipped: string[] }>("POST", `/api/sites/${site.id}/employees/import`, { names: missing });
+        const res = await api<{ created: unknown[]; needsDecision: { name: string }[]; skipped: { name: string; message: string }[] }>("POST", `/api/sites/${site.id}/employees/import`, { names: missing, timesheetId: created.id });
         void queryClient.invalidateQueries({ queryKey: ["/api/sites", site.id, "employees"] });
-        toast({ title: `${res.created.length} added to Employees`, description: "Give them PINs on the Employees page so they can use the time clock and staff portal." });
+        const ask = res.needsDecision.map((x) => x.name);
+        const left = [
+          ask.length ? `${ask.slice(0, 3).join(", ")}${ask.length > 3 ? ` and ${ask.length - 3} more` : ""} already ${ask.length === 1 ? "has" : "have"} pay history here. Add ${ask.length === 1 ? "them" : "each one"} on the Employees page, where you can say if it's the same person.` : "",
+          ...res.skipped.slice(0, 3).map((x) => `${x.name}: ${x.message}`), res.skipped.length > 3 ? `${res.skipped.length - 3} more couldn't be added.` : "",
+        ].filter(Boolean).join(" ");
+        toast({
+          title: `${res.created.length} added to Employees`, ...(left ? { duration: 15000 } : {}),
+          description: left || "Give them PINs on the Employees page so they can use the time clock and staff portal.",
+        });
       } catch (e) { toast({ title: "Couldn't add them", description: errorMessage(e), variant: "destructive" }); }
     };
     const desc = [

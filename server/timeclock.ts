@@ -13,17 +13,20 @@ import type { Express, NextFunction, Request, Response } from "express";
 import { z } from "zod";
 import type { Site } from "@shared/schema";
 import { addDays, daysBetween, isISODate, todayISO } from "@shared/dates";
-import { employeeKey, resolveRates } from "@shared/engine";
-import { type Punch, localRange } from "@shared/punches";
+import { cancelledShifts, employeeKey, resolveRates } from "@shared/engine";
+import { type Punch, localRange, punchesToShifts } from "@shared/punches";
 import {
   type ApprovalMap, type AutoCloseConfig, type DayApproval, type WorkDay, AUTO_CLOSE_NOTE, DEFAULT_AUTO_CLOSE, autoCloseEnabled, autoCloseSchema,
   buildWorkDays, openIssues, overtimeWatch, overtimeWeek, planAutoClose,
 } from "@shared/punchIssues";
-import { punchChecklist } from "@shared/payrollChecklist";
+import { type ClockShift, type OtherSheet, clockShifts, punchChecklist, shiftFinder, waitingIn } from "@shared/payrollChecklist";
+import { rowToDoc } from "@shared/legacy";
 import { db } from "./db";
 import { listPunchesChecked } from "./db/types";
 import * as settings from "./settings";
-import { getEmployee, listEmployees } from "./employees";
+import { everyone, getEmployee, listEmployees } from "./employees";
+import { applyScheduleRules } from "./schedule";
+import { listFixRequests } from "./kioskConfig";
 import { PunchError, recordPunch } from "./punches";
 import { actorOf, audit } from "./audit";
 import { broadcast } from "./live";
@@ -123,9 +126,52 @@ async function employeesWithoutRate(site: Site, names: string[]): Promise<string
   });
 }
 
+/** Requests waiting on Live for this period, with people's current names. Also when the hours come from Square: they were still worked. */
+async function waitingRequests(site: Site, start: string, end: string) {
+  const pending = (await listFixRequests(site.id)).filter((r) => r.status === "pending");
+  if (!pending.length) return [];
+  const names = new Map((await listEmployees(site.id)).map((e) => [e.id, e.name]));
+  const named = pending.map((r) => ({ ...r, employeeName: names.get(r.employeeId) ?? r.employeeName }));
+  return waitingIn(named, await punchesFor(site, start, end), { start, end }, site.rules.timezone);
+}
+
+/** A shift corrected on the clock can move this many days out of the timesheet it was paid on. */
+const SHEET_MARGIN_DAYS = 7;
+/** The location's timesheets around these dates, and each one's shifts: a closed one's are paid, an open one's will be. */
+async function sheetsAround(site: Site, start: string, end: string): Promise<OtherSheet[]> {
+  const store = await db();
+  const def = await settings.defaultSiteId();
+  const from = addDays(start, -SHEET_MARGIN_DAYS), to = addDays(end, SHEET_MARGIN_DAYS);
+  const near = (await store.listTimesheets()).filter((t) => !t.deletedAt && (t.siteId ?? def) === site.id && t.periodStart && t.periodEnd && t.periodEnd >= from && t.periodStart <= to);
+  const sheets = await Promise.all(near.map(async (t): Promise<OtherSheet[]> => {
+    const row = await store.getTimesheet(t.id);
+    if (!row) return [];
+    const doc = rowToDoc(row, { defaultSiteId: site.id, rules: site.rules });
+    const cancelled = new Set(doc.employees.filter((e) => Object.values(e.adjustments).some((a) => a.cancelled))
+      .flatMap((e) => cancelledShifts(doc.shifts.filter((s) => employeeKey(s.employee) === employeeKey(e.name)), e.adjustments, doc.rules)));
+    const out = new Set(doc.employees.filter((e) => e.excluded).map((e) => employeeKey(e.name)));
+    return [{ id: t.id, label: t.customLabel || t.filename || "Untitled timesheet", final: t.status === "final", shifts: doc.shifts.filter((s) => !out.has(employeeKey(s.employee))).map((s) => ({ id: s.id, employee: s.employee, date: s.date, start: s.start, end: s.end, ...(cancelled.has(s) ? { cancelled: true } : {}) })) }];
+  }));
+  return sheets.flat();
+}
+
+/** Finished shifts on the clock for these dates, the same as the hours import, without the ones already paid. For telling whether a draft has them all. */
+async function clockHours(site: Site, start: string, end: string, sheets: OtherSheet[]): Promise<ClockShift[]> {
+  const [punches, list, people, saved] = await Promise.all([punchesFor(site, start, end), listEmployees(site.id), everyone(site.id), settings.getWageProfile(site.id)]);
+  const paid = shiftFinder(sheets.filter((t) => t.final));
+  const tz = site.rules.timezone;
+  const now = new Set(list.map((e) => employeeKey(e.name)));
+  // A former name that is someone else's now doesn't stand for this person any more.
+  const names = Object.fromEntries(people.map((p) => [p.id, [p.name, ...(p.formerNames ?? []).filter((n) => !now.has(employeeKey(n)))]]));
+  const { shifts } = await applyScheduleRules(site, punchesToShifts(punches, { timezone: tz, start, end, names: Object.fromEntries(list.map((e) => [e.id, e.name])) }), start, end);
+  const excluded = new Set(saved.filter((e) => e.excluded).map((e) => employeeKey(e.name)));
+  return clockShifts(shifts, punches, { timezone: tz, names, excluded }).filter((s) => !paid(s, s.names));
+}
+
 // ── Automatic clock-out ───────────────────────────────────────────────────────
 export interface AutoCloseResult { siteId: string; employeeId: string; employeeName: string; date: string; at: string; reason: string; punchIds: string[] }
-let lastRun: { at: string; closed: number } | null = null;
+/** The last automatic check of each location: when, and how many shifts it closed there. */
+const lastRuns = new Map<string, { at: string; closed: number }>();
 let running: Promise<AutoCloseResult[]> | null = null;
 
 /** Punch ids derived from the shift being closed, so a second run (or a race) can never add a second clock-out. */
@@ -168,10 +214,13 @@ export function runAutoClose(now = Date.now(), siteIds?: string[]): Promise<Auto
     const sites = (await settings.getSites()).filter((s) => !siteIds || siteIds.includes(s.id));
     const all: AutoCloseResult[] = [];
     for (const s of sites) {
-      try { all.push(...(await autoCloseSite(s, now))); } catch (err: any) { console.error(`[timeclock] auto clock-out skipped for ${s.id}: ${err?.message ?? err}`); }
+      try {
+        const closed = await autoCloseSite(s, now);
+        all.push(...closed);
+        lastRuns.set(s.id, { at: new Date().toISOString(), closed: closed.length });
+        if (closed.length) broadcast({ type: "timeclock", action: "auto_closed", siteId: s.id, count: closed.length });
+      } catch (err: any) { console.error(`[timeclock] auto clock-out skipped for ${s.id}: ${err?.message ?? err}`); }
     }
-    lastRun = { at: new Date().toISOString(), closed: all.length };
-    if (all.length) broadcast({ type: "timeclock", action: "auto_closed", count: all.length });
     return all;
   });
   running = job;
@@ -243,7 +292,7 @@ export type WorkDayView = ReturnType<typeof dayView>;
 export function registerTimeclockRoutes(app: Express) {
   app.get("/api/sites/:siteId/timeclock/auto-close", h(async (req, res) => {
     const site = await siteOr404(req, res); if (!site) return;
-    res.json({ config: await getAutoClose(site.id), lastRun, lookbackDays: AUTO_CLOSE_LOOKBACK_DAYS });
+    res.json({ config: await getAutoClose(site.id), lastRun: lastRuns.get(site.id) ?? null, lookbackDays: AUTO_CLOSE_LOOKBACK_DAYS });
   }));
 
   app.put("/api/sites/:siteId/timeclock/auto-close", h(async (req, res) => {
@@ -355,6 +404,10 @@ export function registerTimeclockRoutes(app: Express) {
     const days = site.timeSource === "square" ? [] : await workDays(site, start, end);
     const names = [...new Set(days.map((d) => d.employeeName))];
     const noRate = names.length ? await employeesWithoutRate(site, names) : [];
-    res.json({ start, end, timeSource: site.timeSource, items: punchChecklist(days, { start, end }, noRate) });
+    const sheets = await sheetsAround(site, start, end);
+    res.json({
+      start, end, timeSource: site.timeSource, sheets, items: punchChecklist(days, { start, end }, noRate, await waitingRequests(site, start, end)),
+      ...(site.timeSource === "square" ? {} : { clock: await clockHours(site, start, end, sheets) }),
+    });
   }));
 }

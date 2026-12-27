@@ -38,6 +38,9 @@ ADMIN_API_ALLOW= (optional; who may call /api/admin/v1, default the Tailscale ra
 
 App interfaces:
 - GET http://127.0.0.1:$PORT/api/health -> 200 {"ok":true,...}
+  503 {"ok":false,...} when the database can't be used: it could not be opened, reached or upgraded, a table is missing, or nothing
+  can be saved (read-only file or folder, less than 1 MB of disk left; not seen on Supabase). An app that was working gets 60 s first.
+  Always answers within 2 s or so. While not connected, each check (at most every 5 s) also tries to connect again.
 - The build writes dist/SHA256SUMS (every dist file and its sha256). An update is only switched to when
   dist/index.cjs, dist/public/index.html (and dist/faceWorker.cjs where the version has one) are there and every
   listed file matches; then it must answer /api/health for UPDATE_STABLE_SECONDS (15) in a row, or it's rolled back.

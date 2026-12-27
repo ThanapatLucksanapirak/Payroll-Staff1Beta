@@ -8,7 +8,7 @@ import type { LaborReport } from "@shared/labor";
 import { addDays, startOfWeek, todayISO, WEEKDAYS_SHORT, dayOfWeek } from "@shared/dates";
 import { useApp } from "@/context/AppData";
 import { api, errorMessage, queryClient } from "@/lib/api";
-import { canEdit } from "@/lib/roles";
+import { can, canEdit } from "@/lib/roles";
 import { payPeriod } from "@/lib/periods";
 import { useToast } from "@/hooks/use-toast";
 import { SectionLabel } from "@/components/ui/page";
@@ -17,6 +17,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { SegmentedControl } from "@/components/ui/tabs";
 import { NumberInput } from "@/components/workspace/fields";
 import { cn } from "@/lib/utils";
+import { hasHiddenPay } from "@/components/pay/hiddenPay";
 
 type LaborData = LaborReport & { square: { connected: boolean; ok: boolean; message: string | null }; missingRates: string[]; laborMessage?: string | null };
 interface ForecastData {
@@ -201,12 +202,12 @@ export function LaborSection({ className }: { className?: string }) {
                   {l.days.map((d) => (
                     <tr key={d.date} className={cn(d.date > today && "text-muted-foreground")}>
                       <td className="whitespace-nowrap py-2 pl-3 pr-2 sm:px-4"><span className="block sm:inline">{WEEKDAYS_SHORT[dayOfWeek(d.date)]}</span> <span className="text-xs text-muted-foreground sm:text-[13px] sm:text-inherit">{app.date(d.date)}</span></td>
-                      <td className="px-2 py-1.5 sm:px-4"><SalesCell siteId={site.id} date={d.date} value={d.sales} source={d.salesSource} editable={editable && d.date <= today} squareOk={l.square.ok} /></td>
+                      <td className="px-2 py-1.5 sm:px-4"><SalesCell siteId={site.id} date={d.date} value={d.sales} source={d.salesSource} editable={editable && !hasHiddenPay(l) && d.date <= today} squareOk={l.square.ok} /></td>
                       <td className="whitespace-nowrap px-2 py-2 text-right tabular sm:px-4">
                         {d.labor ? app.money(d.labor) : "—"}
                         {d.labor > 0 && (d.laborSource === "punches" || d.laborSource === "square") && <span className="ml-1 text-[11px] text-muted-foreground" title={d.laborSource === "square" ? "Estimated from Square timecards at saved rates" : "Estimated from punches at saved rates"}>est.</span>}
                         {/* Phones: hours under the cost instead of their own column. */}
-                        {d.hours > 0 && <span className="block text-[11px] text-muted-foreground sm:hidden">{d.hours.toFixed(1)} h{!d.labor && " · no rate"}</span>}
+                        {d.hours > 0 && <span className="block text-[11px] text-muted-foreground sm:hidden">{d.hours.toFixed(1)} h{!d.labor && can(app.user, "pay.view") && " · no rate"}</span>}
                       </td>
                       <td className="hidden px-4 py-2 text-right tabular sm:table-cell">{d.hours ? d.hours.toFixed(1) : "—"}</td>
                       {/* No labor cost counted: "—", not a 0.0% that reads as free labor. */}

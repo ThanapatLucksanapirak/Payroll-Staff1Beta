@@ -4,8 +4,9 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { AlertTriangle, ArrowUpDown, CalendarRange, Tablet, Copy, Lock, LockOpen, FileSpreadsheet, LayoutGrid, List, Loader2, MoreHorizontal, MoveRight, Pencil, Plus, RotateCcw, Search, Trash2, Users } from "lucide-react";
 import type { Site, TimesheetSummary } from "@shared/schema";
 import { useApp } from "@/context/AppData";
-import { api, errorMessage, queryClient } from "@/lib/api";
-import { finalizeDescription, timeAgo } from "@/lib/doc";
+import { ApiError, api, errorMessage, queryClient } from "@/lib/api";
+import { timeAgo } from "@/lib/doc";
+import { confirmFinal } from "@/lib/closing";
 import { safeStorage } from "@/lib/storage";
 import { canEdit, isAccountant, isAdmin } from "@/lib/roles";
 import { useToast } from "@/hooks/use-toast";
@@ -69,7 +70,14 @@ export function Dashboard() {
   const patch = useMutation({
     mutationFn: ({ id, body }: { id: string; body: any }) => api("PATCH", `/api/timesheets/${id}`, body),
     onSuccess: invalidate,
-    onError: (e) => toast({ title: "Couldn't update", description: errorMessage(e), variant: "destructive" }),
+    onError: (e, { id }) => (e instanceof ApiError && e.body?.code === "former_name"
+      // Something to do in the timesheet first: stays until dismissed, with the way there.
+      ? toast({
+          title: "Not marked as final", description: e.message.replace(/^Not finalized\. /, ""), variant: "destructive", duration: Infinity,
+          // preventDefault: opening it doesn't dismiss the message, which is needed there.
+          action: <ToastAction altText="Open the timesheet" onClick={(ev) => { ev.preventDefault(); navigate(`/timesheet/${id}`); }}>Open</ToastAction>,
+        })
+      : toast({ title: "Couldn't update", description: errorMessage(e), variant: "destructive" })),
   });
   const restore = useMutation({
     mutationFn: (id: string) => api("POST", `/api/timesheets/${id}/restore`),
@@ -101,7 +109,7 @@ export function Dashboard() {
       onDuplicate={() => duplicate.mutate(t.id)}
       onToggleFinal={async () => {
         if (t.status === "final") return setReopening(t);
-        const ok = await confirm({ title: `Mark “${t.customLabel || t.filename || "Untitled"}” as final?`, description: finalizeDescription(app.user.role === "owner"), confirmLabel: "Mark as final" });
+        const ok = await confirmFinal(confirm, { title: `Mark “${t.customLabel || t.filename || "Untitled"}” as final?`, isOwner: app.user.role === "owner", siteId: t.siteId ?? site.id, start: t.periodStart, end: t.periodEnd, id: t.id });
         if (ok) patch.mutate({ id: t.id, body: { status: "final" } });
       }}
       onMove={(s) => patch.mutate({ id: t.id, body: { siteId: s.id } }, { onSuccess: () => toast({ title: `Moved to ${s.name}` }) })}

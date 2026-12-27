@@ -57,6 +57,12 @@ export const MIGRATIONS: { version: number; name: string; up: (db: Database.Data
   },
 ];
 export const SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;
+/** File -> the copy saved before an upgrade that hasn't succeeded yet. It is tried again and again; one copy is enough. */
+const upgradeCopies = new Map<string, string>();
+
+/** With less free disk space than this, the next save can fail at any moment. */
+const MIN_FREE_BYTES = 1024 * 1024;
+const BUSY_TIMEOUT_MS = 5000;
 
 export class SqliteStore implements DataStore {
   readonly kind = "sqlite" as const;
@@ -76,7 +82,7 @@ export class SqliteStore implements DataStore {
     const existed = fs.existsSync(this.file) && fs.statSync(this.file).size > 0;
     this.db = new Database(this.file);
     this.db.pragma("journal_mode = WAL");
-    this.db.pragma("busy_timeout = 5000");
+    this.db.pragma(`busy_timeout = ${BUSY_TIMEOUT_MS}`);
     this.db.pragma("synchronous = NORMAL");
     this.db.pragma("foreign_keys = ON");
     // Payroll data: readable by the server's own user only (new files were 0644).
@@ -95,11 +101,12 @@ export class SqliteStore implements DataStore {
     const pending = MIGRATIONS.filter((m) => m.version > current);
     if (!pending.length) return;
     const hasData = existed && !!this.db.prepare("select 1 from sqlite_master where type = 'table' and name = 'recent_uploads'").get();
-    if (hasData) {
+    if (hasData && !fs.existsSync(upgradeCopies.get(this.file) ?? "")) {
       const dir = path.join(path.dirname(this.file), "backups");
       fs.mkdirSync(dir, { recursive: true });
       const target = path.join(dir, `before-migration-v${current}-to-v${SCHEMA_VERSION}-${Date.now()}.db`);
       await this.db.backup(target);
+      upgradeCopies.set(this.file, target);
       console.log(`[db] saved a copy before upgrading the schema: ${target}`);
     }
     for (const m of pending) {
@@ -109,6 +116,7 @@ export class SqliteStore implements DataStore {
       })();
       console.log(`[db] applied migration ${m.version} (${m.name})`);
     }
+    upgradeCopies.delete(this.file);
   }
 
   schemaVersion(): number {
@@ -278,6 +286,25 @@ export class SqliteStore implements DataStore {
       return { ok: true, kind: "sqlite", label: this.label, latencyMs: Date.now() - t, error: null, missingTables: [], missingColumns: [], timesheetCount: c.n };
     } catch (err: any) {
       return { ok: false, kind: "sqlite", label: this.label, latencyMs: null, error: err.message, missingTables: [], missingColumns: [], timesheetCount: null };
+    }
+  }
+  async check() {
+    // Asked of the system, never by opening the file: closing a second handle would drop SQLite's own locks on it.
+    const dir = path.dirname(this.file);
+    for (const p of [dir, this.file]) fs.accessSync(p, fs.constants.W_OK);
+    let disk: fs.StatsFs | null = null;
+    try { disk = fs.statfsSync(dir); } catch { /* this disk can't say */ }
+    if (disk && disk.blocks > 0 && disk.bavail * disk.bsize < MIN_FREE_BYTES) throw new StoreError("The disk is full, so nothing can be saved.", 503);
+    this.db.pragma("busy_timeout = 0"); // the whole app would wait
+    try {
+      this.db.prepare("select exists(select 1 from app_settings), exists(select 1 from recent_uploads), exists(select 1 from punches)").get();
+      // Matches no row, so nothing is written, but SQLite refuses it on a database it can only read.
+      this.db.prepare("update app_settings set value = value where false").run();
+    } catch (err: any) {
+      // Locked: someone is saving, so it can be saved to.
+      if (!String(err?.code).startsWith("SQLITE_BUSY")) throw err;
+    } finally {
+      this.db.pragma(`busy_timeout = ${BUSY_TIMEOUT_MS}`);
     }
   }
   close() {

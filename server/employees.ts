@@ -7,9 +7,13 @@ import type { Express, NextFunction, Request, Response } from "express";
 import { z } from "zod";
 import { employeeKey, normalizeName } from "@shared/engine";
 import { rowToDoc } from "@shared/legacy";
+import { advanceBalance, advanceSchema } from "@shared/payExtras";
+import { type NamedPerson, type SheetRef, ownerOf } from "@shared/portal";
+import { type TimesheetDoc, employeeConfigSchema } from "@shared/schema";
 import { db } from "./db";
-import type { DataStore } from "./db/types";
+import type { DataStore, TimesheetRow } from "./db/types";
 import * as settings from "./settings";
+import * as pay from "./pay";
 import { verifyHash } from "./passwords";
 import { getPinKey } from "./config";
 import { actorOf, audit } from "./audit";
@@ -24,6 +28,13 @@ const scrypt = promisify(nodeScrypt) as (pw: string, salt: string, len: number) 
 export interface StoredEmployee {
   id: string;
   name: string;
+  /**
+   * Names they were paid under here before a rename. Finalized timesheets keep the
+   * name they were paid with, so the staff portal looks for these too.
+   */
+  formerNames?: string[];
+  /** By former name (employeeKey): the timesheets that had it when it was changed. On any other, it may be someone else. */
+  formerSheets?: Record<string, string[]>;
   role: string;
   active: boolean;
   pinHash: string | null;
@@ -52,7 +63,12 @@ export interface EmployeeView {
   /** Only for people who manage employees (contact details aren't for every viewer). */
   email?: string; phone?: string; linked?: SyncProvider[];
 }
-interface Directory { salt: string; employees: StoredEmployee[] }
+interface Directory {
+  salt: string;
+  employees: StoredEmployee[];
+  /** People who were renamed and have since left: their timesheets still need to be told apart. */
+  removed?: NamedPerson[];
+}
 
 const key = (siteId: string) => `employees:${siteId}`;
 export const PIN_RE = /^\d{4,6}$/;
@@ -104,11 +120,31 @@ async function load(siteId: string): Promise<Directory> {
   return dir;
 }
 
-async function save(siteId: string, dir: Directory) {
+async function save(siteId: string, changed: Directory) {
   const store = await db();
+  const dir = releaseNames(changed);
   await store.setSetting(key(siteId), JSON.stringify(dir));
+  remember(store, siteId, dir);
+}
+function remember(store: DataStore, siteId: string, dir: Directory) {
   if (!cache || cache.store !== store) cache = { store, dirs: new Map() };
   cache.dirs.set(siteId, { dir, at: Date.now() });
+}
+
+/** A former name that was never on a timesheet, and that someone on the list has now, is only theirs. */
+function releaseNames(dir: Directory): Directory {
+  const now = new Set(dir.employees.map((e) => employeeKey(e.name)));
+  const release = <P extends NamedPerson>(p: P): P => {
+    const kept = p.formerNames?.filter((n) => !now.has(employeeKey(n)) || p.formerSheets?.[employeeKey(n)]?.length !== 0);
+    return kept?.length === p.formerNames?.length ? p : { ...p, formerNames: kept };
+  };
+  return { ...dir, employees: dir.employees.map(release), ...(dir.removed ? { removed: dir.removed.map(release) } : {}) };
+}
+
+/** Everyone a name on a timesheet can belong to: the staff list, then people who were renamed and have left. */
+export async function everyone(siteId: string): Promise<NamedPerson[]> {
+  const dir = await load(siteId);
+  return [...dir.employees, ...(dir.removed ?? [])];
 }
 
 /** Serialise read-modify-write changes per location. */
@@ -258,6 +294,41 @@ async function isManagerPin(siteId: string, pin: string): Promise<boolean> {
 }
 
 const err = (status: number, message: string) => Object.assign(new Error(message), { status });
+/** A name that can't be used as asked. The routes send the code along, so the page can offer a way on. */
+export class NameConflict extends Error {
+  status = 409;
+  constructor(public code: "pay_history" | "former_name" | "rename_conflict", message: string) { super(message); }
+}
+
+/** Someone (on the list, or gone) who had this name before a rename. */
+export const formerHolder = (people: NamedPerson[], name: string, selfId: string | null = null) =>
+  people.find((p) => p.id !== selfId && p.formerNames?.some((n) => employeeKey(n) === employeeKey(name)));
+
+/**
+ * Pay history and finalized statements belong to whoever has the name. So a name that
+ * already has some is only given out once someone has said it's the same person, and
+ * never when it belongs to someone who has a newer name.
+ */
+function checkHistory(dir: Directory, selfId: string | null, name: string, history: Map<string, string>, samePerson: boolean) {
+  const k = employeeKey(name);
+  const from = history.get(k);
+  const was = formerHolder([...dir.employees, ...(dir.removed ?? [])], name, selfId);
+  if (was && (from || was.formerSheets?.[k]?.length)) {
+    throw new NameConflict("former_name", dir.removed?.includes(was)
+      ? `${name} was renamed to ${was.name} before leaving. If this is the same person, add them as ${was.name}. If not, use a slightly different name.`
+      : `${was.name} is already on the list and used to be called ${name}. If this is someone else, use a slightly different name.`);
+  }
+  if (from && !samePerson) throw new NameConflict("pay_history", `${name} already has pay history here (${from}). If this is someone else, use a slightly different name.`);
+}
+
+/** Someone who left under this name and is back: they keep their former names. */
+function welcomeBack(dir: Directory, e: StoredEmployee, samePerson: boolean): Directory {
+  const back = samePerson ? dir.removed?.find((r) => employeeKey(r.name) === employeeKey(e.name)) : undefined;
+  if (!back) return dir;
+  e.formerNames = [...(e.formerNames ?? []), ...(back.formerNames ?? [])];
+  e.formerSheets = { ...back.formerSheets, ...e.formerSheets };
+  return { ...dir, removed: dir.removed!.filter((r) => r !== back) };
+}
 const MANAGER_CLASH = "That's this location's kiosk manager PIN. Choose a different one.";
 
 async function checkUnique(dir: Directory, selfId: string | null, name: string, pinHash: string | null) {
@@ -275,7 +346,10 @@ export const employeeInputSchema = z.object({
   phone: z.string().trim().max(30).refine((v) => !v || !!normPhone(v), "Enter a valid phone number, or leave it empty.").optional(),
 });
 
-export async function createEmployee(siteId: string, input: z.input<typeof employeeInputSchema>): Promise<StoredEmployee> {
+/** `samePerson`: someone confirmed that the pay history under this name is theirs. */
+interface NameOptions { samePerson?: boolean; history?: Map<string, string> }
+
+export async function createEmployee(siteId: string, input: z.input<typeof employeeInputSchema>, opts: NameOptions = {}): Promise<StoredEmployee> {
   const data = employeeInputSchema.parse(input);
   return withLock(siteId, async () => {
     const dir = await load(siteId);
@@ -283,17 +357,19 @@ export async function createEmployee(siteId: string, input: z.input<typeof emplo
     const pinHash = data.pin ? await hashPin(data.pin, dir.salt) : null;
     await checkUnique(dir, null, name, pinHash);
     if (data.pin && (await isManagerPin(siteId, data.pin))) throw err(409, MANAGER_CLASH);
+    checkHistory(dir, null, name, opts.history ?? (await payHistory(siteId)), !!opts.samePerson);
     const now = new Date().toISOString();
     const id = `emp_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
     const e: StoredEmployee = { id, name, role: data.role, active: data.active, pinHash, pinEnc: data.pin ? encryptPin(data.pin, siteId, id) : null, createdAt: now, updatedAt: now };
     if (data.email) e.email = normEmail(data.email);
     if (data.phone) e.phone = normPhone(data.phone);
-    await save(siteId, { ...dir, employees: [...dir.employees, e] });
+    const known = welcomeBack(dir, e, !!opts.samePerson);
+    await save(siteId, { ...known, employees: [...dir.employees, e] });
     return e;
   });
 }
 
-export async function updateEmployee(siteId: string, id: string, patch: Partial<z.input<typeof employeeInputSchema>>): Promise<StoredEmployee> {
+export async function updateEmployee(siteId: string, id: string, patch: Partial<z.input<typeof employeeInputSchema>>, opts: NameOptions = {}): Promise<StoredEmployee> {
   const data = parsePatch(employeeInputSchema, patch);
   return withLock(siteId, async () => {
     const dir = await load(siteId);
@@ -311,9 +387,268 @@ export async function updateEmployee(siteId: string, id: string, patch: Partial<
     }
     await checkUnique(dir, id, next.name, data.pin ? next.pinHash : null);
     if (data.pin && (await isManagerPin(siteId, data.pin))) throw err(409, MANAGER_CLASH);
-    await save(siteId, { ...dir, employees: dir.employees.map((e) => (e.id === id ? next : e)) });
-    return next;
+    const changed = (d = dir) => ({ ...d, employees: dir.employees.map((e) => (e.id === id ? next : e)) });
+    const [was, now] = [employeeKey(cur.name), employeeKey(next.name)];
+    if (was === now) { await save(siteId, changed()); return next; }
+    // A rename: no timesheet is being finalized and no pay record changed while this runs.
+    return pay.whilePayIsStill(siteId, async () => {
+      const sheets = await sheetNames(siteId);
+      const former = (cur.formerNames ?? []).filter((n) => employeeKey(n) !== now);
+      // Going back to their own former name needs no question, unless it has been on a timesheet since.
+      const own = former.length < (cur.formerNames ?? []).length;
+      const mine = cur.formerSheets?.[now];
+      if (!own || (mine && sheets.some((s) => !mine.includes(s.id) && s.names.includes(now)))) {
+        checkHistory(dir, id, next.name, await payHistory(siteId, sheets), !!opts.samePerson);
+      }
+      const people = [...dir.employees, ...(dir.removed ?? [])];
+      // Timesheets with the old name, and the open ones that show it because they have an even older one
+      // (a tab may still save it).
+      const theirs = new Set([was, ...(cur.formerNames ?? []).map(employeeKey)]);
+      const had = sheets.filter((s) => s.names.some((k) => {
+        const o = theirs.has(k) && (k === was || !s.final) ? ownerOf(k, s, people) : null;
+        return !!o?.sure && o.person.id === id;
+      })).map((s) => s.id);
+      next.formerNames = [...former.filter((n) => employeeKey(n) !== was), cur.name];
+      next.formerSheets = Object.fromEntries([...Object.entries(cur.formerSheets ?? {}).filter(([k]) => k !== now), [was, had]]);
+      await saveRename(siteId, changed(welcomeBack(dir, next, !!opts.samePerson)), await moveRecords(siteId, cur.name, next.name));
+      return next;
+    });
   });
+}
+
+// ── Renaming: pay records follow the name ─────────────────────────────────────
+// Saved rates, rate history, advances and standing items are matched to a person by
+// name, so a rename moves them to the new name. Timesheets are never written: a
+// finalized one is what was paid, and any other gets today's names when it is opened,
+// copied or finalized (currentNames). Which timesheets had the old name is kept with
+// the person, because the same name on a later one may be somebody else.
+const parsed = (raw: string | null | undefined): any => { try { return raw ? JSON.parse(raw) : null; } catch { return null; } };
+
+/** A timesheet and the names on it (as employeeKey). */
+interface SheetNames extends SheetRef { final: boolean; trashed: boolean; names: string[] }
+const docNames = (d: TimesheetDoc) => [...d.shifts.map((s) => s.employee), ...d.employees.map((e) => e.name), ...d.manualEmployees.map((m) => m.name)];
+
+/** Every name on a stored timesheet. Read straight from the row, because opening it properly checks every shift and takes far longer. */
+function namesOn(row: TimesheetRow, open: () => TimesheetDoc): string[] {
+  const list = (v: unknown, field: string) => (Array.isArray(v) ? v : []).map((x: any) => String(x?.[field] ?? ""));
+  const saved = [...list(row.wages_json, "name"), ...list(row.manual_employees_json, "name")];
+  const paid = list(row.result_json?.employees, "name");
+  const names = !(row.meta_json?.version >= 2) || !Array.isArray(row.meta_json.shifts)
+    ? [...docNames(open()), ...saved, ...paid] // from the app's first version
+    : [...list(row.meta_json.shifts, "employee"), ...saved, ...(row.meta_json.status === "final" ? paid : [])];
+  return [...new Set([...new Set(names)].map(employeeKey))].filter(Boolean);
+}
+
+// Names by timesheet, for the version they were read from. A save gives a timesheet a new
+// updated_at, so an entry can't outlive a change. One saved in the last moments isn't kept:
+// it could change again within the same millisecond.
+const SETTLED_MS = 2_000;
+let known: { store: DataStore; sheets: Map<string, { version: string; siteId: string; names: SheetNames }>; looked: Set<string> } | null = null;
+const versionOf = (updatedAt: string | null | undefined, createdAt: string) => `${updatedAt ?? ""}|${createdAt}`;
+
+/** Every timesheet at a location, the Trash included, with the names on it (unreadable ones left out). */
+async function sheetNames(siteId: string): Promise<SheetNames[]> {
+  const store = await db();
+  if (known?.store !== store) known = { store, sheets: new Map(), looked: new Set() };
+  known.looked.add(siteId);
+  const memo = known.sheets;
+  const def = await settings.defaultSiteId();
+  const site = await settings.getSite(siteId);
+  if (!site) return [];
+  const list = (await store.listTimesheets()).filter((t) => (t.siteId ?? def) === siteId);
+  const out: SheetNames[] = [];
+  const read = async (id: string) => {
+    const row = await store.getTimesheet(id);
+    if (!row) return;
+    try {
+      const names = namesOn(row, () => rowToDoc(row, { defaultSiteId: site.id, rules: site.rules }));
+      const s: SheetNames = { id: row.id, createdAt: row.created_at, final: row.meta_json?.status === "final", trashed: !!row.meta_json?.deletedAt, names };
+      out.push(s);
+      if (Date.now() - Date.parse(row.updated_at ?? row.created_at) > SETTLED_MS) memo.set(id, { version: versionOf(row.updated_at, row.created_at), siteId, names: s });
+    } catch { /* unreadable row */ }
+  };
+  const missing: string[] = [];
+  for (const t of list) {
+    const m = memo.get(t.id);
+    if (m && m.version === versionOf(t.updatedAt, t.createdAt)) out.push(m.names); else missing.push(t.id);
+  }
+  for (let i = 0; i < missing.length; i += 4) {
+    await Promise.all(missing.slice(i, i + 4).map(read));
+    await new Promise((r) => setImmediate(r)); // let everyone else have a turn
+  }
+  const here = new Set(list.map((t) => t.id));
+  for (const [id, m] of memo) if (m.siteId === siteId && !here.has(id)) memo.delete(id);
+  return out;
+}
+
+/**
+ * A timesheet with the names people have now, when it already had their former name at
+ * the time of the rename. Left as it is: a former name that came in later, and one that
+ * is there together with the new name (both are for a person to sort out).
+ */
+export async function currentNames(doc: TimesheetDoc, sheet: SheetRef): Promise<TimesheetDoc> {
+  const people = await everyone(doc.siteId);
+  let out = doc;
+  for (const n of new Set(docNames(doc))) {
+    const o = ownerOf(n, sheet, people);
+    const to = o?.sure ? o.person.name : n;
+    if (employeeKey(to) === employeeKey(n) || docNames(out).some((x) => employeeKey(x) === employeeKey(to))) continue;
+    out = renameInDoc(out, employeeKey(n), to);
+  }
+  return out;
+}
+
+/**
+ * Before a timesheet is saved: hours under a former name that weren't on it before, for that
+ * person, came in after the rename. They may be somebody else's, so on this timesheet the
+ * name no longer stands for the person who had it.
+ */
+export async function noteLateNames(doc: TimesheetDoc, row: TimesheetRow, open: () => Promise<TimesheetDoc>) {
+  if (!(row.meta_json?.version >= 2)) return; // the first version's shifts have no lasting ids
+  const siteId = doc.siteId;
+  /** The shifts and hand-typed people under any of these names. */
+  const ids = (d: TimesheetDoc, keys: string[]) => [...d.shifts.filter((s) => keys.includes(employeeKey(s.employee))), ...d.manualEmployees.filter((m) => keys.includes(employeeKey(m.name)))].map((x) => x.id);
+  const used = (await everyone(siteId)).flatMap((p) => (p.formerNames ?? []).map(employeeKey)
+    .filter((k) => p.formerSheets?.[k]?.includes(row.id)).map((k) => ({ p, k, now: ids(doc, [k]) }))).filter((x) => x.now.length);
+  if (!used.length) return;
+  const saved = await open();
+  const late = used.filter(({ p, now }) => {
+    const theirs = new Set(ids(saved, [p.name, ...p.formerNames!].map(employeeKey)));
+    return !now.some((id) => theirs.has(id));
+  });
+  if (!late.length) return;
+  await withLock(siteId, async () => {
+    const dir = await load(siteId);
+    const drop = <P extends NamedPerson>(p: P): P => {
+      const keys = late.filter((x) => x.p.id === p.id).map((x) => x.k);
+      return keys.length ? { ...p, formerSheets: Object.fromEntries(Object.entries(p.formerSheets ?? {}).map(([k, list]) => [k, keys.includes(k) ? list.filter((id) => id !== row.id) : list])) } : p;
+    };
+    await save(siteId, { ...dir, employees: dir.employees.map(drop), ...(dir.removed ? { removed: dir.removed.map(drop) } : {}) });
+  });
+}
+
+function renameInDoc(d: TimesheetDoc, fromKey: string, to: string): TimesheetDoc {
+  const name = (n: string) => (employeeKey(n) === fromKey ? to : n);
+  return {
+    ...d,
+    shifts: d.shifts.map((s) => ({ ...s, employee: name(s.employee) })),
+    employees: d.employees.map((e) => ({ ...e, name: name(e.name) })),
+    manualEmployees: d.manualEmployees.map((m) => ({ ...m, name: name(m.name) })),
+    ...(d.payExtras ? { payExtras: {
+      ...d.payExtras,
+      recurring: d.payExtras.recurring.map((r) => ({ ...r, employee: name(r.employee) })),
+      advances: d.payExtras.advances.map((a) => ({ ...a, employee: name(a.employee) })),
+    } } : {}),
+  };
+}
+
+/**
+ * Why a timesheet (after currentNames) can't be finalized: it pays someone under a former
+ * name, so their rate, standing items and advances, which have the new name, would be missed.
+ * It never says who it is: hours that came in after the rename may be somebody else's.
+ */
+export async function formerNameProblem(siteId: string, sheet: SheetRef | null, paid: string[]): Promise<string | null> {
+  const people = await everyone(siteId);
+  const said = paid.flatMap((n) => {
+    const o = ownerOf(n, sheet, people);
+    if (!o || employeeKey(o.person.name) === employeeKey(n)) return [];
+    return `${n} was renamed to ${o.person.name}. On the Shifts tab, use Rename / merge: pick ${o.person.name} for the same person, or a slightly different name for someone else.`;
+  });
+  return said.length ? said.join(" ") : null;
+}
+
+/** Refuses to save a pay record under a name that was changed: no timesheet would ever use it. */
+export async function refuseFormerNames(siteId: string, names: string[]) {
+  const people = await everyone(siteId);
+  for (const n of names) {
+    const o = ownerOf(n, null, people);
+    if (o && !o.sure) throw new NameConflict("former_name", `Nothing was saved. ${normalizeName(n)} was renamed to ${o.person.name}. Use ${o.person.name}, or a slightly different name for someone else.`);
+  }
+}
+
+/**
+ * The pay records with a new name, ready to save. Refuses when both names hold records
+ * that can't be joined without guessing a rate or taking something twice.
+ */
+async function moveRecords(siteId: string, from: string, to: string): Promise<{ key: string; value: string }[]> {
+  const [a, b] = [employeeKey(from), employeeKey(to)];
+  const wagesKey = `saved_wages:${siteId}`; // as server/settings.ts keeps them, with the first version's key as fallback
+  const keys = [wagesKey, ...(siteId === settings.LEGACY_SITE_ID ? ["saved_wages"] : []), pay.PAY_KEYS.rates(siteId), pay.PAY_KEYS.advances(siteId), pay.PAY_KEYS.settings(siteId)];
+  const values = await (await db()).getSettings(keys);
+  const out: { key: string; value: string }[] = [];
+  const both: string[] = [];
+  const is = (k: string) => (x: any) => employeeKey(String(x?.name ?? x?.employee ?? "")) === k;
+
+  const wages = parsed(values[wagesKey] ?? values.saved_wages);
+  if (Array.isArray(wages) && wages.some(is(a))) {
+    const rate = (e: any) => JSON.stringify(employeeConfigSchema.safeParse({ ...e, name: "-", adjustments: {}, bonuses: [], deductions: [] }).data ?? e);
+    if (wages.some(is(b)) && rate(wages.findLast(is(a))) !== rate(wages.findLast(is(b)))) both.push("a saved rate");
+    out.push({ key: wagesKey, value: JSON.stringify(wages.filter((e) => !is(b)(e)).map((e) => (is(a)(e) ? { ...e, name: to } : e))) });
+  }
+  const rates = parsed(values[pay.PAY_KEYS.rates(siteId)]);
+  if (rates?.[a]) {
+    const { [a]: mine, [b]: theirs, ...rest } = rates;
+    const segs = (x: any) => (x?.history?.length ? JSON.stringify(x.history) : "");
+    if (segs(mine) && segs(theirs) && segs(mine) !== segs(theirs)) both.push("earlier rates");
+    out.push({ key: pay.PAY_KEYS.rates(siteId), value: JSON.stringify({ ...rest, [b]: { ...(segs(mine) || !theirs ? mine : theirs), name: to } }) });
+  }
+  const advances = parsed(values[pay.PAY_KEYS.advances(siteId)]);
+  if (Array.isArray(advances) && advances.some(is(a))) {
+    const owes = (k: string) => advances.filter(is(k)).some((x) => { const p = advanceSchema.safeParse(x); return p.success && advanceBalance(p.data).remaining > 0; });
+    if (owes(a) && owes(b)) both.push("an advance still owed");
+    out.push({ key: pay.PAY_KEYS.advances(siteId), value: JSON.stringify(advances.map((x) => (is(a)(x) ? { ...x, employee: to } : x))) });
+  }
+  const ps = parsed(values[pay.PAY_KEYS.settings(siteId)]);
+  if (Array.isArray(ps?.recurring) && ps.recurring.some(is(a))) {
+    const on = (k: string) => ps.recurring.some((x: any) => is(k)(x) && x.active !== false);
+    if (on(a) && on(b)) both.push("a standing bonus or deduction");
+    out.push({ key: pay.PAY_KEYS.settings(siteId), value: JSON.stringify({ ...ps, recurring: ps.recurring.map((x: any) => (is(a)(x) ? { ...x, employee: to } : x)) }) });
+  }
+  if (both.length) throw new NameConflict("rename_conflict", `${from} and ${to} each have ${both.join(" and ")}. Make them match or remove one first, so nobody is paid the wrong amount.`);
+
+  return out;
+}
+
+/**
+ * Save a rename: the staff list and the pay records go to the database together, as one
+ * transaction (SQLite) or one request (Supabase), so all of them change or none do.
+ */
+async function saveRename(siteId: string, changed: Directory, records: { key: string; value: string }[]) {
+  const store = await db();
+  const dir = releaseNames(changed);
+  const list = JSON.stringify(dir);
+  try {
+    await store.importAll({ settings: [...records, { key: key(siteId), value: list }], timesheets: [] });
+  } catch (e) {
+    cache?.dirs.delete(siteId); // read it again, whatever is there now
+    // Over a network the answer can get lost after everything was saved.
+    if (store.kind === "sqlite" || (await store.getSetting(key(siteId)).catch(() => null)) !== list) throw e;
+  }
+  remember(store, siteId, dir);
+}
+
+/**
+ * Names with pay history at this location, and where it is: saved rates, rate
+ * history, advances, standing items and timesheets.
+ */
+export async function payHistory(siteId: string, sheets?: SheetNames[]): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  const add = (name: unknown, from: string) => {
+    const k = employeeKey(String(name ?? ""));
+    if (k && !out.has(k)) out.set(k, from);
+  };
+  for (const w of await settings.getWageProfile(siteId)) add(w.name, "saved rates");
+  for (const r of Object.values(await pay.getRateHistory(siteId))) add(r.name, "rate history");
+  for (const a of await pay.getAdvances(siteId)) add(a.employee, "advances");
+  for (const r of (await pay.getPaySettings(siteId)).recurring) add(r.employee, "standing bonuses or deductions");
+  const all = sheets ?? (await sheetNames(siteId));
+  const kept = all.filter((s) => !s.trashed);
+  for (const s of kept) if (s.final) for (const n of s.names) add(n, "finalized timesheets");
+  for (const s of kept) for (const n of s.names) add(n, "timesheets");
+  // One in the Trash can be restored, with the name still on it.
+  for (const s of all) for (const n of s.names) add(n, "a timesheet in the Trash");
+  for (const r of (await load(siteId)).removed ?? []) if (Object.values(r.formerSheets ?? {}).some((x) => x.length)) add(r.name, "timesheets under an earlier name");
+  return out;
 }
 
 /** Give an active employee this PIN unless they already have one (or are gone or inactive): true when it was set. */
@@ -346,8 +681,14 @@ export const employeeRemovedHooks: ((siteId: string, employeeId: string) => void
 export async function deleteEmployee(siteId: string, id: string): Promise<boolean> {
   const removed = await withLock(siteId, async () => {
     const dir = await load(siteId);
-    if (!dir.employees.some((e) => e.id === id)) return false;
-    await save(siteId, { ...dir, employees: dir.employees.filter((e) => e.id !== id) });
+    const gone = dir.employees.find((e) => e.id === id);
+    if (!gone) return false;
+    const { name, formerNames, formerSheets, updatedAt } = gone;
+    if (formerNames?.length) await renamePunches(siteId, id, name);
+    await save(siteId, {
+      ...dir, employees: dir.employees.filter((e) => e.id !== id),
+      ...(formerNames?.length ? { removed: [...(dir.removed ?? []), { id, name, formerNames, formerSheets, updatedAt }] } : {}),
+    });
     return true;
   });
   if (removed) {
@@ -358,10 +699,23 @@ export async function deleteEmployee(siteId: string, id: string): Promise<boolea
   return removed;
 }
 
+/**
+ * Hours of someone who is no longer on the list come in under the name on their punches.
+ * Put the name their pay records have on the ones a timesheet can still be made from.
+ */
+async function renamePunches(siteId: string, employeeId: string, name: string) {
+  try {
+    const store = await db();
+    const from = new Date(Date.now() - 400 * 86_400_000).toISOString();
+    const old = (await store.listPunches({ siteId, employeeId, from, limit: 20_000 })).filter((p) => employeeKey(p.employeeName) !== employeeKey(name));
+    for (let i = 0; i < old.length; i += 10) await Promise.all(old.slice(i, i + 10).map((p) => store.updatePunch(p.id, { employeeName: name })));
+  } catch (e: any) { console.error(`[employees] couldn't put the new name on the punches of ${employeeId}: ${e?.message ?? e}`); }
+}
+
 /** Names already used at this location (saved wages and recent timesheets) that are not in the directory yet. */
 export async function nameSuggestions(siteId: string): Promise<{ name: string; from: string }[]> {
   const store = await db();
-  const existing = new Set((await listEmployees(siteId)).map((e) => employeeKey(e.name)));
+  const existing = new Set([...(await listEmployees(siteId)).map((e) => e.name), ...(await everyone(siteId)).flatMap((p) => p.formerNames ?? [])].map(employeeKey));
   const found = new Map<string, { name: string; from: string }>();
   const add = (raw: string, from: string) => {
     const name = normalizeName(raw);
@@ -387,7 +741,9 @@ export async function nameSuggestions(siteId: string): Promise<{ name: string; f
 }
 
 type Handler = (req: Request, res: Response) => Promise<unknown>;
-const h = (fn: Handler) => (req: Request, res: Response, next: NextFunction) => { fn(req, res).catch(next); };
+const h = (fn: Handler) => (req: Request, res: Response, next: NextFunction) => {
+  fn(req, res).catch((e) => (e instanceof NameConflict ? res.status(e.status).json({ error: e.message, code: e.code }) : next(e)));
+};
 
 async function siteOr404(req: Request, res: Response) {
   const site = await settings.getSite(String(req.params.siteId));
@@ -401,25 +757,31 @@ export function registerEmployeeRoutes(app: Express) {
     const site = await siteOr404(req, res); if (!site) return;
     const user = res.locals.user as UserRecord | undefined;
     const full = !!user && (await hasPermission(user, "employees.manage"));
+    // Someone who may add or rename people is looking. After a restart, read the names on the
+    // timesheets now, in the background, so that saving is quick.
+    if (full && !known?.looked.has(site.id)) void sheetNames(site.id).catch(() => undefined);
     res.json((await listEmployees(site.id)).map((e) => view(e, full)).sort((a, b) => a.name.localeCompare(b.name)));
   }));
+  // A person's answer to "is this the same person?" (these routes are only for people who manage employees).
+  const samePerson = (req: Request) => req.body?.samePerson === true;
+  const CONFIRMED = "confirmed as the same person with pay history under this name";
   // Employee changes go to Settings → Activity: who added, changed or removed whom,
   // and when a PIN was set or cleared (never the PIN itself).
   app.post("/api/sites/:siteId/employees", h(async (req, res) => {
     const site = await siteOr404(req, res); if (!site) return;
-    const e = await createEmployee(site.id, req.body);
-    audit({ ...actorOf(req, res), action: "employee.create", target: `employee:${e.id}`, detail: `${e.name} at ${site.name}${e.pinHash ? ", with a PIN" : ""}` });
+    const e = await createEmployee(site.id, req.body, { samePerson: samePerson(req) });
+    audit({ ...actorOf(req, res), action: "employee.create", target: `employee:${e.id}`, detail: `${e.name} at ${site.name}${e.pinHash ? ", with a PIN" : ""}${samePerson(req) ? `, ${CONFIRMED}` : ""}` });
     res.json(view(e, true));
   }));
   app.put("/api/sites/:siteId/employees/:id", h(async (req, res) => {
     const site = await siteOr404(req, res); if (!site) return;
     const id = String(req.params.id);
     const before = (await listEmployees(site.id)).find((x) => x.id === id);
-    const e = await updateEmployee(site.id, id, req.body);
-    const changed = Object.keys(req.body ?? {}).filter((k) => k !== "pin");
+    const e = await updateEmployee(site.id, id, req.body, { samePerson: samePerson(req) });
+    const changed = Object.keys(req.body ?? {}).filter((k) => k !== "pin" && k !== "samePerson");
     const pin = req.body && "pin" in req.body ? (req.body.pin ? "PIN changed" : "PIN cleared") : "";
-    const renamed = before && before.name !== e.name ? `renamed from ${before.name}` : "";
-    audit({ ...actorOf(req, res), action: pin ? "employee.pin" : "employee.update", target: `employee:${e.id}`, detail: [e.name, renamed, pin, changed.length ? `fields: ${changed.slice(0, 8).join(", ")}` : ""].filter(Boolean).join(", ") });
+    const renamed = before && before.name !== e.name ? `renamed from ${before.name}${employeeKey(before.name) === employeeKey(e.name) ? "" : " (pay records moved to the new name)"}` : "";
+    audit({ ...actorOf(req, res), action: pin ? "employee.pin" : "employee.update", target: `employee:${e.id}`, detail: [e.name, renamed, renamed && samePerson(req) ? CONFIRMED : "", pin, changed.length ? `fields: ${changed.slice(0, 8).join(", ")}` : ""].filter(Boolean).join(", ") });
     res.json(view(e, true));
   }));
   app.delete("/api/sites/:siteId/employees/:id", h(async (req, res) => {
@@ -509,14 +871,36 @@ export function registerEmployeeRoutes(app: Express) {
   }));
   app.post("/api/sites/:siteId/employees/import", h(async (req, res) => {
     const site = await siteOr404(req, res); if (!site) return;
-    const { names } = z.object({ names: z.array(z.string().trim().min(1).max(80)).min(1).max(500) }).parse(req.body);
+    const list = z.array(z.string().trim().min(1).max(500)).max(500);
+    const body = z.object({
+      names: list.min(1), samePerson: list.default([]),
+      /** The new timesheet these names come from: being on that draft isn't earlier pay history. */
+      timesheetId: z.string().max(64).optional(),
+    }).parse(req.body);
+    const same = new Set(body.samePerson.map(employeeKey));
+    const history = await payHistory(site.id, (await sheetNames(site.id)).filter((s) => s.final || s.id !== body.timesheetId));
+    // Everyone asked for ends up in one of these, so nobody is left out without a word.
     const created: EmployeeView[] = [];
-    const skipped: string[] = [];
-    for (const n of names) {
-      try { created.push(view(await createEmployee(site.id, { name: n }))); } catch { skipped.push(n); }
+    const needsDecision: { name: string; from: string }[] = [];
+    const skipped: { name: string; message: string }[] = [];
+    const confirmed: string[] = [];
+    for (const name of body.names) {
+      if (normalizeName(name).length > 80) { skipped.push({ name, message: "This name is longer than 80 characters." }); continue; }
+      const samePerson = same.has(employeeKey(name));
+      const from = history.get(employeeKey(name)) ?? "";
+      try {
+        created.push(view(await createEmployee(site.id, { name }, { samePerson, history })));
+        if (samePerson && from) confirmed.push(name);
+      } catch (e: any) {
+        if (e instanceof NameConflict && e.code === "pay_history") needsDecision.push({ name, from });
+        else {
+          if (e?.status !== 409) console.error("[employees] couldn't import a name:", e);
+          skipped.push({ name, message: e?.status === 409 ? e.message : `${name} couldn't be added. Try again.` });
+        }
+      }
     }
-    if (created.length) audit({ ...actorOf(req, res), action: "employee.create", target: `site:${site.id}`, detail: `${created.length} added from a timesheet at ${site.name}` });
-    res.json({ created, skipped });
+    if (created.length) audit({ ...actorOf(req, res), action: "employee.create", target: `site:${site.id}`, detail: `${created.length} added from a timesheet at ${site.name}${confirmed.length ? `; ${CONFIRMED}: ${confirmed.join(", ")}` : ""}` });
+    res.json({ created, needsDecision, skipped });
   }));
 }
 

@@ -116,3 +116,22 @@ test("weekday overrides and grace minutes", () => {
   });
   assert.deepEqual(r.employees[0].days.map((d) => d.dayType), ["full_day", "full_day"]);
 });
+
+test("a weekly overtime limit of 0 means no weekly limit; the daily limit still works", () => {
+  // 5 x 9 h = 45 h at $20
+  const shifts = ["2026-11-02", "2026-11-03", "2026-11-04", "2026-11-05", "2026-11-06"].map((d) => sh("Z", d, 540, 540 + 9 * 60));
+  const pay = (extra: Partial<typeof rules>) => {
+    const e = computePayroll({
+      shifts, employees: [emp("Z", { payBasis: "hourly", hourlyRate: 20 })], manualEmployees: [], categories: [],
+      rules: { ...rules, overtimeEnabled: true, overtimeMultiplier: 1.5, ...extra },
+    }).employees[0];
+    return { ot: e.overtimeHours, pay: e.totalPay, days: e.days.map((d) => d.overtimeHours) };
+  };
+  // Neither limit set: nothing is overtime
+  assert.deepEqual(pay({ overtimeWeeklyHours: 0, overtimeDailyHours: 0 }), { ot: 0, pay: 45 * 20, days: [0, 0, 0, 0, 0] });
+  // Only the daily limit: 1 h over 8 each day
+  assert.deepEqual(pay({ overtimeWeeklyHours: 0, overtimeDailyHours: 8 }), { ot: 5, pay: 40 * 20 + 5 * 30, days: [1, 1, 1, 1, 1] });
+  // Limits above 0 are unchanged, however small
+  assert.deepEqual(pay({ overtimeWeeklyHours: 40, overtimeDailyHours: 0 }), { ot: 5, pay: 40 * 20 + 5 * 30, days: [0, 0, 0, 0, 5] });
+  assert.deepEqual(pay({ overtimeWeeklyHours: 1, overtimeDailyHours: 0 }), { ot: 44, pay: 20 + 44 * 30, days: [8, 9, 9, 9, 9] });
+});

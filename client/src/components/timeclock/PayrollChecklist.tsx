@@ -2,13 +2,14 @@ import { useMemo, useState, type ReactNode } from "react";
 import { useLocation } from "wouter";
 import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, CheckCircle2, ChevronRight, CircleDashed, ListChecks, Wrench } from "lucide-react";
-import type { AnalysisResult, Site } from "@shared/schema";
-import { type ChecklistItem, mergeChecklists, timesheetChecklist } from "@shared/payrollChecklist";
+import type { AnalysisResult, Site, TimesheetDoc } from "@shared/schema";
+import { type ChecklistItem, type ClockShift, hoursChecklist, hoursGap, mergeChecklists, timesheetChecklist } from "@shared/payrollChecklist";
 import { isISODate, todayISO } from "@shared/dates";
 import { useApp } from "@/context/AppData";
 import { errorMessage } from "@/lib/api";
 import { payPeriod } from "@/lib/periods";
-import { type ChecklistData, tcKeys } from "@/lib/timeclock";
+import type { ClosingData } from "@/lib/closing";
+import { tcKeys } from "@/lib/timeclock";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -18,13 +19,16 @@ import { cn } from "@/lib/utils";
 type Tab = NonNullable<ChecklistItem["tab"]>;
 
 /** Everything still wrong for a pay period. Never blocks: it only points to where to fix things. */
-export function PayrollChecklistDialog({ site, onClose, period, result, onTab, footer }: {
+export function PayrollChecklistDialog({ site, onClose, period, result, draft, onAddHours, onTab, footer }: {
   site: Site;
   onClose: () => void;
   /** Fixed period (from a timesheet). Without it, the owner picks last or this pay period. */
   period?: { start: string; end: string } | null;
   /** The timesheet's computed payroll: adds flagged days and its own rate check. */
   result?: AnalysisResult | null;
+  /** The open draft: checked for hours the time clock has and it lacks. */
+  draft?: { id: string; doc: TimesheetDoc; createdAt: string | null };
+  onAddHours?: (shifts: ClockShift[]) => void;
   /** Open a workspace tab (when shown from a timesheet). */
   onTab?: (tab: Tab, item?: ChecklistItem) => void;
   footer?: ReactNode;
@@ -46,11 +50,13 @@ export function PayrollChecklistDialog({ site, onClose, period, result, onTab, f
   }, [fixed, which, site.rules]);
   // The server limits ranges to 62 days.
   const queryable = Date.parse(range.end) - Date.parse(range.start) < 62 * 86_400_000 && range.end >= range.start;
-  const q = useQuery<ChecklistData>({ queryKey: tcKeys.checklist(site.id, range.start, range.end), enabled: queryable, staleTime: 0 });
-  const items = useMemo(() => mergeChecklists(q.data?.items ?? [], result ? timesheetChecklist(result) : null), [q.data, result]);
+  const q = useQuery<ClosingData>({ queryKey: tcKeys.checklist(site.id, range.start, range.end), enabled: queryable, staleTime: 0 });
+  const gap = useMemo(() => (draft && q.data ? hoursGap(q.data.clock ?? [], draft.doc, draft.createdAt, q.data.sheets?.filter((x) => x.id !== draft.id)) : null), [q.data, draft?.id, draft?.doc, draft?.createdAt]); // eslint-disable-line react-hooks/exhaustive-deps
+  const items = useMemo(() => mergeChecklists(q.data?.items ?? [], result ? [...(gap ? hoursChecklist(gap) : []), ...timesheetChecklist(result)] : null), [q.data, gap, result]);
   const loading = queryable && q.isLoading;
 
   const go = (i: ChecklistItem) => {
+    if (i.id === "missing-hours" && gap && onAddHours) { onAddHours(gap.missing); onClose(); return; }
     if (i.tab && onTab) { onTab(i.tab, i); onClose(); return; }
     if (i.href) { navigate(i.href); onClose(); }
   };
@@ -71,6 +77,9 @@ export function PayrollChecklistDialog({ site, onClose, period, result, onTab, f
             </TabsList>
           </Tabs>
         )}
+        {!queryable && (
+          <p className="flex items-start gap-2 rounded-lg bg-warning-soft px-3 py-2 text-[13px] font-medium text-warning" role="status"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />These dates cover more than 62 days, so the time clock wasn't checked. Look at Live for punches still waiting.</p>
+        )}
         {loading ? (
           <div className="divide-y divide-border/70 overflow-hidden rounded-xl border border-card-border" aria-busy="true" aria-label="Checking this pay period">
             {[0, 1, 2].map((i) => (
@@ -82,11 +91,11 @@ export function PayrollChecklistDialog({ site, onClose, period, result, onTab, f
           </div>
         ) : q.error ? (
           <p className="flex items-start gap-2 rounded-lg bg-danger-soft px-3 py-2 text-[13px] font-medium text-danger" role="alert"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />{errorMessage(q.error)}</p>
-        ) : items.length === 0 ? (
+        ) : items.length === 0 ? queryable && (
           <div className="flex flex-col items-center gap-2 py-8 text-center" data-testid="checklist-all-clear">
             <span className="flex h-11 w-11 items-center justify-center rounded-full bg-success-soft text-success"><CheckCircle2 className="h-5 w-5" /></span>
             <p className="text-[15px] font-semibold">All clear</p>
-            <p className="max-w-xs text-[13px] text-muted-foreground">No open shifts, punch problems, unapproved days or missing rates for these dates.</p>
+            <p className="max-w-xs text-[13px] text-muted-foreground">No punches waiting on Live, open shifts, punch problems, missing hours, unapproved days or missing rates for these dates.</p>
           </div>
         ) : (
           <ul className="divide-y divide-border/70 overflow-hidden rounded-xl border border-card-border" data-testid="list-checklist">

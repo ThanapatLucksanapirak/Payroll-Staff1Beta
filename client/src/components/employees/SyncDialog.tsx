@@ -213,7 +213,7 @@ export function SyncDialog({ siteId, status, employees, onClose }: {
               {i.history && !i.blocked && (
                 <>
                   <p className="text-warning">{i.history}</p>
-                  <label className="flex min-h-10 cursor-pointer items-center gap-2 text-[13px]"><Checkbox checked={!!same[i.key]} onCheckedChange={(v) => setSame((s) => ({ ...s, [i.key]: !!v }))} data-testid={`checkbox-sync-same-${i.key}`} />Same person</label>
+                  <label className="flex min-h-10 cursor-pointer items-center gap-2 text-[13px]"><Checkbox checked={!!same[i.key]} onCheckedChange={(v) => setSame((s) => ({ ...s, [i.key]: !!v }))} data-testid={`checkbox-sync-same-${i.key}`} />This is the same person</label>
                 </>
               )}
             </div>
@@ -230,7 +230,7 @@ export function SyncDialog({ siteId, status, employees, onClose }: {
                 {i.history && !i.blocked && (
                   <>
                     <p className="text-warning">{i.history}</p>
-                    <label className="flex min-h-10 cursor-pointer items-center gap-2 text-[13px]"><Checkbox checked={!!same[i.key]} onCheckedChange={(v) => setSame((s) => ({ ...s, [i.key]: !!v }))} data-testid={`checkbox-sync-same-${i.key}`} />Same person</label>
+                    <label className="flex min-h-10 cursor-pointer items-center gap-2 text-[13px]"><Checkbox checked={!!same[i.key]} onCheckedChange={(v) => setSame((s) => ({ ...s, [i.key]: !!v }))} data-testid={`checkbox-sync-same-${i.key}`} />This is the same person</label>
                   </>
                 )}
               </div>

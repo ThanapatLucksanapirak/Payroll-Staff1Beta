@@ -11,6 +11,7 @@ let active: DataStore | null = null;
 let activeConfig: DatabaseConfig | null = null;
 let initError: string | null = null;
 let initPromise: Promise<void> | null = null;
+let retrying: Promise<void> | null = null;
 
 export function createStore(cfg: DatabaseConfig): DataStore {
   if (cfg.kind === "sqlite") return new SqliteStore(cfg.path ? path.resolve(DATA_DIR, cfg.path) : path.join(DATA_DIR, "payroll.db"));
@@ -25,13 +26,15 @@ export function initDatabase(): Promise<void> {
   if (initPromise) return initPromise;
   initPromise = (async () => {
     const cfg = effectiveDatabaseConfig();
+    let store: DataStore | null = null;
     try {
-      const store = createStore(cfg);
+      store = createStore(cfg);
       await store.init();
       active = store;
       activeConfig = cfg;
       initError = null;
     } catch (err: any) {
+      store?.close(); // each retry opens a new one
       initError = err.message;
       activeConfig = cfg;
       console.error("[db] could not connect:", err.message);
@@ -40,11 +43,15 @@ export function initDatabase(): Promise<void> {
   return initPromise;
 }
 
-/** Retry a failed startup connection (e.g. the network was down). */
-export async function retryInit() {
-  if (active) return;
-  initPromise = null;
-  await initDatabase();
+/** Retry a failed startup connection (e.g. the network was down). One attempt at a time, shared by everyone who asks. */
+export function retryInit(): Promise<void> {
+  retrying ??= (async () => {
+    await initPromise;
+    if (active) return;
+    initPromise = null;
+    await initDatabase();
+  })().finally(() => { retrying = null; });
+  return retrying;
 }
 
 export async function db(): Promise<DataStore> {
@@ -61,6 +68,43 @@ export function closeDatabase() {
   try { active?.close(); } catch { /* ignore */ }
   active = null;
   initPromise = null;
+  checkedAt = failingSince = -Infinity;
+}
+
+// ── Can the database be used? (GET /api/health) ─────────────────────────────
+/** The page is public, so however many ask, the database is checked at most this often. */
+const CHECK_EVERY_MS = 5_000;
+/** Answer within this even if the database doesn't: callers give up after 3 to 5 seconds. */
+const ANSWER_WITHIN_MS = 2_000;
+/** A database that was working may fail for this long before it counts as unusable. */
+const HICCUP_MS = 60_000;
+let checking: Promise<void> | null = null;
+let checkedAt = -Infinity;
+/** When the checks started to fail. Null: the last one was good. -Infinity: none has been good yet. */
+let failingSince: number | null = -Infinity;
+
+/** What the last check found wrong, so the log says it once. */
+let problem: string | null = null;
+
+/** Look whether payroll data can be read and saved, connecting first if the app isn't connected. */
+async function checkDatabase() {
+  const started = performance.now();
+  try {
+    await (await db()).check();
+    failingSince = problem = null;
+  } catch (err: any) {
+    failingSince ??= started;
+    if (active && err?.message !== problem) console.error("[db] the database can't be used:", err?.message);
+    problem = err?.message ?? null;
+  }
+  checkedAt = performance.now();
+}
+
+/** False when the app has no working database: it couldn't connect or upgrade it, or it has been failing for a while. */
+export async function databaseUsable(): Promise<boolean> {
+  if (!checking && performance.now() - checkedAt >= CHECK_EVERY_MS) checking = checkDatabase().finally(() => { checking = null; });
+  if (checking) await Promise.race([checking, new Promise((r) => setTimeout(r, ANSWER_WITHIN_MS).unref())]);
+  return !!active && (failingSince === null || performance.now() - failingSince < HICCUP_MS);
 }
 
 export function dbStatus() {

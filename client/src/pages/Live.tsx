@@ -178,7 +178,7 @@ export function LivePage() {
 
           <LiveTimeclockPanel site={site} />
           {editable && <FaceAlerts siteId={site.id} tz={tz} editable={editable} />}
-          <FixRequests siteId={site.id} tz={tz} editable={editable} />
+          <FixRequests siteId={site.id} tz={tz} editable={editable} employees={data.employees.filter((e) => e.inDirectory)} />
           <ShiftNotes siteId={site.id} tz={tz} editable={editable} employees={data.employees.filter((e) => e.inDirectory)} />
 
           <section>

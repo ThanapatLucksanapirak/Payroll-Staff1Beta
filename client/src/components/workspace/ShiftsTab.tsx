@@ -1,11 +1,12 @@
 import { useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { Clock, FilePlus2, Pencil, Plus, Trash2 } from "lucide-react";
-import type { EmployeeConfig, Shift } from "@shared/schema";
-import { employeeKey, round2, shiftEmployeeNames } from "@shared/engine";
-import { todayISO } from "@shared/dates";
+import type { EmployeeConfig, Shift, TimesheetDoc } from "@shared/schema";
+import { employeeKey, normalizeName, round2, shiftEmployeeNames } from "@shared/engine";
+import { daysBetween, todayISO } from "@shared/dates";
 import { useApp } from "@/context/AppData";
 import { api } from "@/lib/api";
-import { deleteShifts, newManualShift, renameEmployee, syncEmployees, upsertShift } from "@/lib/doc";
+import { applyProfile, deleteShifts, newManualShift, renameEmployee, syncEmployees, upsertShift } from "@/lib/doc";
 import { useToast } from "@/hooks/use-toast";
 import { useConfirm } from "@/components/ConfirmDialog";
 import { ImportDialog, type ImportResult } from "@/components/import/ImportDialog";
@@ -16,6 +17,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Field, NumberInput, Section, TimeInput } from "./fields";
+import { hasHiddenPay } from "@/components/pay/hiddenPay";
 import { EmptyState } from "@/components/ui/empty-state";
 import type { WsProps } from "./types";
 
@@ -25,6 +27,55 @@ const SOURCE_LABELS: Record<string, string> = { csv: "CSV", square: "Square", to
 const cell = "py-1.5 pr-2 max-md:block max-md:p-0 max-md:before:mb-1 max-md:before:block max-md:before:text-xs max-md:before:font-medium max-md:before:text-muted-foreground max-md:before:content-[attr(data-label)]";
 const PAGE = 150;
 
+/**
+ * Give someone on this timesheet another name: their shifts, their rate and what was typed
+ * in for them by hand. With a name that is already here the two become one person, and a
+ * shift both of them have counts once. Someone without a rate gets the new name's saved one.
+ */
+export function renameOnSheet(doc: TimesheetDoc, from: string, to: string, savedRates: EmployeeConfig[] = []): TimesheetDoc {
+  const [was, now, name] = [employeeKey(from), employeeKey(to), normalizeName(to)];
+  if (!name) return doc;
+  const at = (s: Shift) => `${s.date}|${s.start}|${s.end}`;
+  const have = new Set(was === now ? [] : doc.shifts.filter((s) => employeeKey(s.employee) === now).map(at));
+  const next = renameEmployee({
+    ...doc,
+    shifts: doc.shifts.filter((s) => employeeKey(s.employee) !== was || !have.has(at(s))),
+    manualEmployees: doc.manualEmployees.map((m) => (employeeKey(m.name) === was ? { ...m, name } : m)),
+  }, from, name);
+  const blank = (e: EmployeeConfig) => e.categoryId === "custom" && !e.fullDayRate && !e.halfDayRate && !e.hourlyRate;
+  return { ...next, employees: next.employees.map((e) => (employeeKey(e.name) === now && blank(e) ? applyProfile([e], savedRates).employees[0]! : e)) };
+}
+
+/** The shifts of `from` that overlap one of `to` without being the same: after a merge both would be paid. */
+export function overlapsInMerge(shifts: Shift[], from: string, to: string): Shift[] {
+  const of = (name: string) => shifts.filter((s) => employeeKey(s.employee) === employeeKey(name));
+  const theirs = of(to);
+  return of(from).filter((a) => {
+    const near = theirs.map((b) => { const d = daysBetween(a.date, b.date) * 1440; return { start: b.start + d, end: b.end + d }; });
+    return !near.some((b) => b.start === a.start && b.end === a.end) && near.some((b) => Math.min(a.end, b.end) > Math.max(a.start, b.start));
+  });
+}
+
+/**
+ * Which imported shifts to add to a timesheet. Shifts from Square and from the time clock keep
+ * their id, so one that is already here isn't added again, even if it now comes in under another
+ * name or its times were changed here or there since: that would pay it twice. `changed` are
+ * those with other times, for a person to check.
+ */
+export function shiftsToAdd(here: Shift[], incoming: Shift[]): { fresh: Shift[]; changed: Shift[] } {
+  const at = (s: Shift) => `${employeeKey(s.employee)}|${s.date}|${s.start}|${s.end}`;
+  const seen = new Set(here.map(at));
+  const byId = new Map(here.filter((s) => /^(sq|ki)_/.test(s.id ?? "")).map((s) => [s.id, s]));
+  const changed: Shift[] = [];
+  const fresh = incoming.filter((s) => {
+    const had = s.id ? byId.get(s.id) : undefined;
+    if (!had) return !seen.has(at(s));
+    if (had.date !== s.date || had.start !== s.start || had.end !== s.end || (had.breakMinutes ?? 0) !== (s.breakMinutes ?? 0)) changed.push(s);
+    return false;
+  });
+  return { fresh, changed };
+}
+
 export function ShiftsTab(p: WsProps) {
   const app = useApp();
   const { toast } = useToast();
@@ -33,7 +84,12 @@ export function ShiftsTab(p: WsProps) {
   const names = useMemo(() => shiftEmployeeNames(doc.shifts).sort((a, b) => a.localeCompare(b)), [doc.shifts]);
   const [who, setWho] = useState(ALL);
   const [limit, setLimit] = useState(PAGE);
-  const [renaming, setRenaming] = useState<string | null>(null);
+  // Everyone who is paid on this timesheet, with or without shifts: Rename / merge has to reach them all.
+  const everyone = useMemo(() => {
+    const m = new Map([...names, ...p.result.employees.map((e) => e.name)].map((n) => [employeeKey(n), n]));
+    return [...m.values()].sort((a, b) => a.localeCompare(b));
+  }, [names, p.result.employees]);
+  const [renaming, setRenaming] = useState(false);
   const [adding, setAdding] = useState(false);
   const [importing, setImporting] = useState(false);
 
@@ -47,21 +103,8 @@ export function ShiftsTab(p: WsProps) {
   const append = async (r: ImportResult) => {
     let profile: EmployeeConfig[] = [];
     if (app.prefs.autoApplySavedRates) profile = await api<EmployeeConfig[]>("GET", `/api/sites/${site.id}/wages`).catch(() => []);
-    const seen = new Set(doc.shifts.map((s) => `${employeeKey(s.employee)}|${s.date}|${s.start}|${s.end}`));
-    // Square shifts keep their timecard id, so the same timecard isn't added twice
-    // even if it now comes in under another name (an employee linked in Employees → Sync).
-    // A timecard edited in Square after it was pulled is not added again either (that
-    // would pay the shift twice); the toast names it so the hours can be fixed here.
-    const byId = new Map(doc.shifts.filter((s) => s.id?.startsWith("sq_")).map((s) => [s.id, s]));
-    const changed: Shift[] = [];
-    const fresh = r.shifts.filter((s) => {
-      const had = s.id ? byId.get(s.id) : undefined;
-      if (had) {
-        if (had.date !== s.date || had.start !== s.start || had.end !== s.end || (had.breakMinutes ?? 0) !== (s.breakMinutes ?? 0)) changed.push(s);
-        return false;
-      }
-      return !seen.has(`${employeeKey(s.employee)}|${s.date}|${s.start}|${s.end}`);
-    });
+    if (hasHiddenPay(profile)) profile = []; // zeros, not saved rates
+    const { fresh, changed } = shiftsToAdd(doc.shifts, r.shifts);
     const added = fresh.length;
     edit((d) => {
       const shifts = [...d.shifts, ...fresh];
@@ -71,7 +114,7 @@ export function ShiftsTab(p: WsProps) {
     const notes = [
       dupes ? `${dupes} already here ${dupes === 1 ? "was" : "were"} skipped.` : "",
       changed.length
-        ? `${changed.length} shift${changed.length === 1 ? " was" : "s were"} changed in Square after ${changed.length === 1 ? "it was" : "they were"} pulled and ${changed.length === 1 ? "was" : "were"} not updated here: ${changed.slice(0, 3).map((s) => `${s.employee} on ${s.date}`).join(", ")}${changed.length > 3 ? ", …" : ""}. Check ${changed.length === 1 ? "it" : "them"} on this tab.`
+        ? `${changed.length} shift${changed.length === 1 ? " has" : "s have"} other times here than ${r.source === "kiosk" ? "on the time clock" : "in Square"} and ${changed.length === 1 ? "was" : "were"} left as ${changed.length === 1 ? "it is" : "they are"}: ${changed.slice(0, 3).map((s) => `${s.employee} on ${s.date}`).join(", ")}${changed.length > 3 ? ", …" : ""}. Check ${changed.length === 1 ? "it" : "them"} on this tab.`
         : "",
     ].filter(Boolean).join(" ");
     toast({ title: `${added} shift${added === 1 ? "" : "s"} added`, description: notes || undefined, ...(changed.length ? { variant: "destructive" as const } : {}) });
@@ -84,6 +127,7 @@ export function ShiftsTab(p: WsProps) {
         description="Every punch used to calculate pay. Times after midnight roll into the next day automatically."
         actions={!locked && (
           <>
+            {everyone.length > 0 && <Button variant="outline" size="sm" onClick={() => setRenaming(true)} data-testid="button-rename-employee"><Pencil /> Rename / merge</Button>}
             <Button variant="outline" size="sm" onClick={() => setImporting(true)} data-testid="button-add-data"><FilePlus2 /> Import more</Button>
             <Button size="sm" onClick={() => setAdding(true)} data-testid="button-add-shift"><Plus /> Add shift</Button>
           </>
@@ -97,7 +141,6 @@ export function ShiftsTab(p: WsProps) {
               {names.map((n) => <SelectItem key={n} value={n}>{n}</SelectItem>)}
             </SelectContent>
           </Select>
-          {who !== ALL && !locked && <Button variant="outline" size="sm" onClick={() => setRenaming(who)} data-testid="button-rename-employee"><Pencil /> Rename / merge</Button>}
         </div>
 
         {rows.length === 0 ? <EmptyState compact icon={Clock} title="No shifts yet" description={locked ? "This timesheet has no shifts." : "Add a shift by hand or import more from Square, a CSV or a PDF."} /> : (
@@ -142,19 +185,24 @@ export function ShiftsTab(p: WsProps) {
         )}
       </Section>
 
-      <RenameDialog
-        from={renaming}
-        names={names}
-        onClose={() => setRenaming(null)}
-        onSave={async (to) => {
-          const from = renaming!;
-          const merging = names.some((n) => employeeKey(n) === employeeKey(to)) && employeeKey(to) !== employeeKey(from);
-          if (merging && !(await confirm({ title: `Merge ${from} into ${to}?`, description: `All of ${from}'s shifts move to ${to}. ${to}'s pay rates are kept.`, confirmLabel: "Merge" }))) return;
-          edit((d) => renameEmployee(d, from, to));
-          setWho(to.trim());
-          setRenaming(null);
+      {renaming && <RenameDialog
+        siteId={doc.siteId}
+        first={who === ALL ? (everyone.length === 1 ? everyone[0]! : "") : who}
+        names={everyone}
+        onClose={() => setRenaming(false)}
+        onSave={async (from, to) => {
+          const merging = everyone.some((n) => employeeKey(n) === employeeKey(to)) && employeeKey(to) !== employeeKey(from);
+          const double = merging ? overlapsInMerge(doc.shifts, from, to) : [];
+          const check = double.length ? ` ${double.length === 1 ? "One shift overlaps" : `${double.length} shifts overlap`} with other times (${double.slice(0, 3).map((s) => app.date(s.date)).join(", ")}${double.length > 3 ? ", …" : ""}) and both would be paid. After merging, delete the wrong ${double.length === 1 ? "one" : "ones"} on this tab.` : "";
+          if (merging && !(await confirm({ title: `Merge ${from} into ${to}?`, description: `All of ${from}'s shifts and pay move to ${to}. A shift both have counts once. ${to}'s pay rates are kept.${check}`, confirmLabel: "Merge" }))) return;
+          let rates: EmployeeConfig[] = [];
+          if (app.prefs.autoApplySavedRates) rates = await api<EmployeeConfig[]>("GET", `/api/sites/${site.id}/wages`).catch(() => []);
+          if (hasHiddenPay(rates)) rates = []; // zeros, not saved rates
+          edit((d) => renameOnSheet(d, from, to, rates));
+          setWho(ALL);
+          setRenaming(false);
         }}
-      />
+      />}
       <AddShiftDialog open={adding} onOpenChange={setAdding} names={names} defaultDate={doc.periodEnd || todayISO(site.rules.timezone)}
         onAdd={(s) => edit((d) => { const shifts = [...d.shifts, s]; return { ...d, shifts, employees: syncEmployees(shifts, d.employees, site) }; })} />
       <ImportDialog open={importing} onOpenChange={setImporting} site={site} mode="append" onComplete={append} />
@@ -167,21 +215,33 @@ function rollEnd(start: number, end: number) {
   return e <= start % 1440 ? e + 1440 : e;
 }
 
-function RenameDialog({ from, names, onClose, onSave }: { from: string | null; names: string[]; onClose: () => void; onSave: (to: string) => void }) {
-  const [to, setTo] = useState("");
+function RenameDialog({ siteId, first, names, onClose, onSave }: { siteId: string; first: string; names: string[]; onClose: () => void; onSave: (from: string, to: string) => void }) {
+  const [from, setFrom] = useState(first);
+  const [to, setTo] = useState(first);
+  // Suggest the staff list too: the right name is often one that isn't on this timesheet yet.
+  const staff = useQuery<{ name: string }[]>({ queryKey: ["/api/sites", siteId, "employees"] });
+  const options = [...new Map([...names, ...(staff.data ?? []).map((e) => e.name)].map((n) => [employeeKey(n), n])).values()].filter((n) => employeeKey(n) !== employeeKey(from)).sort((a, b) => a.localeCompare(b));
   return (
-    <Dialog open={!!from} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="max-w-sm" onOpenAutoFocus={() => setTo(from ?? "")}>
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="max-w-sm">
         <DialogHeader>
-          <DialogTitle>Rename {from}</DialogTitle>
-          <DialogDescription>Type an existing name to merge two people (for example when a POS spells a name two ways).</DialogDescription>
+          <DialogTitle>Rename / merge</DialogTitle>
+          <DialogDescription>Changes a name on this timesheet only. Use a name that is already here to merge two people.</DialogDescription>
         </DialogHeader>
-        <Input list="ws-names" value={to} onChange={(e) => setTo(e.target.value)} autoFocus data-testid="input-rename-employee" />
-        <datalist id="ws-names">{names.filter((n) => n !== from).map((n) => <option key={n} value={n} />)}</datalist>
-        <DialogFooter>
-          <Button variant="outline" onClick={onClose}>Cancel</Button>
-          <Button disabled={!to.trim() || to.trim() === from} onClick={() => onSave(to)} data-testid="button-rename-employee-save">Save</Button>
-        </DialogFooter>
+        <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); if (from && to.trim() && to.trim() !== from) onSave(from, to); }}>
+          <Field label="Person">
+            <Select value={from} onValueChange={(v) => { setFrom(v); setTo(v); }}>
+              <SelectTrigger data-testid="select-rename-person"><SelectValue placeholder="Choose who to rename" /></SelectTrigger>
+              <SelectContent>{names.map((n) => <SelectItem key={n} value={n}>{n}</SelectItem>)}</SelectContent>
+            </Select>
+          </Field>
+          <Field label="New name"><Input list="ws-names" autoFocus={!!first} value={to} maxLength={120} disabled={!from} onChange={(e) => setTo(e.target.value)} data-testid="input-rename-employee" /></Field>
+          <datalist id="ws-names">{options.map((n) => <option key={n} value={n} />)}</datalist>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
+            <Button type="submit" disabled={!from || !to.trim() || to.trim() === from} data-testid="button-rename-employee-save">Save</Button>
+          </DialogFooter>
+        </form>
       </DialogContent>
     </Dialog>
   );

@@ -11,6 +11,13 @@ import { PERIOD_LABELS } from "@/lib/periods";
 
 type Props = { rules: SiteRules; onChange: (r: SiteRules) => void; disabled?: boolean; /** Show location-only fields (time zone, pay period). */ siteLevel?: boolean };
 
+/** The overtime section's one-line summary. A limit of 0 is off, so it isn't named. */
+function overtimeText(r: SiteRules): string {
+  if (r.overtimeWeeklyHours > 0) return `On · after ${r.overtimeWeeklyHours} h/week at ${r.overtimeMultiplier}×`;
+  if (r.overtimeDailyHours > 0) return `On · after ${r.overtimeDailyHours} h/day at ${r.overtimeMultiplier}×`;
+  return "On · no weekly or daily limit set, so nothing counts as overtime";
+}
+
 export function RulesEditor({ rules, onChange, disabled, siteLevel }: Props) {
   const set = <K extends keyof SiteRules>(k: K, v: SiteRules[K]) => onChange({ ...rules, [k]: v });
   const overrides = Object.entries(rules.weekdayOverrides ?? {}).sort(([a], [b]) => Number(a) - Number(b));
@@ -88,12 +95,12 @@ export function RulesEditor({ rules, onChange, disabled, siteLevel }: Props) {
       </Group>
       </Disclosure>
 
-      <Disclosure title="Overtime (hourly employees)" description={rules.overtimeEnabled ? `On · after ${rules.overtimeWeeklyHours} h/week at ${rules.overtimeMultiplier}×` : "Off"} defaultOpen={rules.overtimeEnabled} testid="disclosure-overtime">
+      <Disclosure title="Overtime (hourly employees)" description={rules.overtimeEnabled ? overtimeText(rules) : "Off"} defaultOpen={rules.overtimeEnabled} testid="disclosure-overtime">
       <Group>
         <Toggle label="Pay overtime" checked={rules.overtimeEnabled} onChange={(v) => set("overtimeEnabled", v)} disabled={disabled} className="sm:col-span-2" />
         {rules.overtimeEnabled && (
           <>
-            <Field label="After hours per week"><NumberInput step="1" value={rules.overtimeWeeklyHours} onChange={(n) => set("overtimeWeeklyHours", Math.min(168, n))} disabled={disabled} /></Field>
+            <Field label="After hours per week" hint="0 = no weekly limit"><NumberInput step="1" value={rules.overtimeWeeklyHours} onChange={(n) => set("overtimeWeeklyHours", Math.min(168, n))} disabled={disabled} /></Field>
             <Field label="After hours per day" hint="0 = no daily limit"><NumberInput step="0.5" value={rules.overtimeDailyHours} onChange={(n) => set("overtimeDailyHours", Math.min(24, n))} disabled={disabled} /></Field>
             <Field label="Multiplier"><NumberInput step="0.05" min={1} value={rules.overtimeMultiplier} onChange={(n) => set("overtimeMultiplier", Math.min(4, Math.max(1, n)))} disabled={disabled} /></Field>
           </>

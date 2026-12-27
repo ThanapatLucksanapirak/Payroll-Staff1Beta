@@ -9,11 +9,13 @@ import type { Express, NextFunction, Request, Response } from "express";
 import { z } from "zod";
 import type { Site } from "@shared/schema";
 import { isISODate, localToInstant } from "@shared/dates";
-import { PUNCH_TYPES } from "@shared/punches";
+import { type PunchType, PUNCH_LABELS, PUNCH_TYPES } from "@shared/punches";
 import {
-  type FixRequest, type ShiftNote, FIX_TYPE_LABELS, MAX_STATIONS, acknowledge, fixTimeProblem, noteActive,
+  type FixRequest, type FixRequestView, type ShiftNote, FIX_TYPE_LABELS, MAX_FOLDED, MAX_STATIONS, MAX_UNVERIFIED_WAITING, acknowledge, fixLabel, fixNote, fixTimeProblem,
+  noteActive,
 } from "@shared/kiosk";
 import { FACE_RETENTION_MAX_DAYS, FACE_RETENTION_MIN_DAYS } from "@shared/face";
+import { employeeKey } from "@shared/engine";
 import { db } from "./db";
 import * as settings from "./settings";
 import { actorOf, audit } from "./audit";
@@ -43,6 +45,46 @@ export interface KioskDeps {
 }
 
 const kioskSignal = (siteId: string, kind: "fix_request" | "note") => broadcast({ type: "kiosk", kind, siteId });
+
+// ── Punches saved offline that couldn't be accepted ──────────────────────────
+const sameQueued = (r: FixRequest, queuedId: string) => r.queuedId === queuedId || !!r.folded?.some((x) => x.id === queuedId);
+/** Whether this punch from a tablet's offline queue is already a request (waiting or decided). */
+export async function isHeld(siteId: string, queuedId: string): Promise<boolean> {
+  return (await listFixRequests(siteId)).some((r) => sameQueued(r, queuedId));
+}
+
+export interface HeldPunch { id: string; type: PunchType; at: string; employeeId: string; employeeName: string; refused: string; unverified: boolean }
+
+/**
+ * Keep a punch saved offline that can't be accepted as a request for a manager.
+ * It isn't worked time until one approves it. The same punch sent twice is one
+ * request. Throws when it can't be saved, so the tablet keeps the punch.
+ */
+export async function holdQueuedPunch(siteId: string, deviceId: string, ip: string, p: HeldPunch): Promise<void> {
+  const added = await updateFixRequests(siteId, (list) => {
+    if (list.some((r) => sameQueued(r, p.id))) return { list, result: "already" };
+    const now = new Date().toISOString();
+    const r: FixRequest = {
+      id: newId("fr"), employeeId: p.employeeId, employeeName: p.employeeName, type: p.type, at: p.at, note: "", createdAt: now,
+      deviceId, status: "pending", decidedAt: null, decidedBy: null, reason: "", punchId: null,
+      queuedId: p.id, refused: p.refused, ...(p.unverified ? { unverified: true } : {}),
+    };
+    const waiting = list.filter((x) => x.unverified && x.status === "pending");
+    if (!p.unverified || waiting.filter((x) => !x.folded).length < MAX_UNVERIFIED_WAITING) return { list: [...list, r], result: "listed" };
+    // The list is full: this punch joins the one request that stands for all the extra ones, so managers still see it.
+    const one = { id: p.id, name: p.employeeName, type: p.type, at: p.at };
+    const cur = waiting.find((x) => x.folded);
+    if (!cur) return { list: [...list, { ...r, queuedId: `folded:${r.id}`, employeeId: "", employeeName: "Several people", refused: "Wrong PINs.", folded: [one], foldedCount: 1, foldedUntil: now }], result: "folded" };
+    const next = { ...cur, at: p.at < cur.at ? p.at : cur.at, folded: cur.folded!.length < MAX_FOLDED ? [...cur.folded!, one] : cur.folded, foldedCount: cur.foldedCount! + 1, foldedUntil: now };
+    return { list: list.map((x) => (x.id === cur.id ? next : x)), result: "folded" };
+  });
+  if (added === "already") return;
+  audit({
+    userId: null, userName: p.unverified ? "Kiosk (not confirmed)" : `${p.employeeName} (kiosk)`, ip, action: "kiosk.fix-request", target: `site:${siteId}`,
+    detail: `Saved offline, not accepted: ${p.employeeName}, ${PUNCH_LABELS[p.type]} at ${p.at}. ${p.refused}`,
+  });
+  kioskSignal(siteId, "fix_request");
+}
 
 // ── Device-token routes ──────────────────────────────────────────────────────
 export function registerKioskDeviceFeatureRoutes(app: Express, deps: KioskDeps) {
@@ -83,7 +125,8 @@ export function registerKioskDeviceFeatureRoutes(app: Express, deps: KioskDeps) 
     const problem = fixTimeProblem(Date.parse(at));
     if (problem) return res.status(400).json({ error: problem, code: "time" });
     const created = await updateFixRequests(site.id, (list) => {
-      if (list.filter((r) => r.status === "pending" && r.employeeId === e.id).length >= 10) return { list, result: null };
+      // Punches held from the tablet's offline queue don't count: they aren't something the person asked for.
+      if (list.filter((r) => r.status === "pending" && r.employeeId === e.id && !r.queuedId).length >= 10) return { list, result: null };
       const r: FixRequest = {
         id: newId("fr"), employeeId: e.id, employeeName: e.name, type: body.type, at, note: body.note, createdAt: new Date().toISOString(),
         deviceId: device.id, status: "pending", decidedAt: null, decidedBy: null, reason: "", punchId: null,
@@ -103,6 +146,21 @@ async function siteOr404(req: Request, res: Response) {
   if (!site) { res.status(404).json({ error: "Location not found." }); return null; }
   return site;
 }
+
+/**
+ * A request for Live: the person's name now, or, when they're no longer on the list, that the
+ * manager has to choose. Someone is suggested only when exactly one person has (or had) that name.
+ */
+function fixView(r: FixRequest, people: StoredEmployee[]): FixRequestView {
+  const e = people.find((x) => x.id === r.employeeId);
+  if (e) return e.name === r.employeeName ? r : { ...r, nameNow: e.name };
+  if (r.status !== "pending" || r.folded) return r;
+  const same = people.filter((x) => [x.name, ...(x.formerNames ?? [])].some((n) => employeeKey(n) === employeeKey(r.employeeName)));
+  return { ...r, choose: { preselect: same.length === 1 ? same[0].id : null } };
+}
+
+/** Who and what a request is about, in the activity log's words. */
+const fixWords = (r: FixRequest) => (r.folded ? `${r.foldedCount} punches with a wrong PIN` : `${r.employeeName}: ${fixLabel(r)}${r.queuedId ? " (saved offline)" : ""}`);
 
 const noteView = (n: ShiftNote, now = Date.now()) => ({ ...n, active: noteActive(n, now) });
 
@@ -165,34 +223,47 @@ export function registerKioskFeatureAdminRoutes(app: Express) {
   // Fix requests from the kiosk.
   app.get("/api/sites/:siteId/fix-requests", h(async (req, res) => {
     const site = await siteOr404(req, res); if (!site) return;
-    const list = await listFixRequests(site.id);
+    const people = await listEmployees(site.id);
+    const list = (await listFixRequests(site.id)).map((r) => fixView(r, people));
     res.json(list.sort((a, b) => (a.status === "pending" ? 0 : 1) - (b.status === "pending" ? 0 : 1) || b.createdAt.localeCompare(a.createdAt)));
   }));
   app.post("/api/sites/:siteId/fix-requests/:id/approve", h(async (req, res) => {
     const site = await siteOr404(req, res); if (!site) return;
-    const body = z.object({ at: instant.optional(), note: z.string().trim().max(300).optional(), force: z.boolean().optional() }).parse(req.body ?? {});
+    const body = z.object({
+      at: instant.optional(), note: z.string().trim().max(300).optional(), force: z.boolean().optional(),
+      /** Who it's for, when the person it came from is no longer on the employee list. */
+      employeeId: z.string().min(1).max(64).optional(),
+    }).parse(req.body ?? {});
     const id = String(req.params.id);
     const actor = actorOf(req, res);
     const out = await updateFixRequests(site.id, async (list) => {
       const cur = list.find((r) => r.id === id);
       if (!cur) throw new PunchError("That request no longer exists.", 404, "missing");
       if (cur.status !== "pending") throw new PunchError(`This request was already ${cur.status}.`, 409, "decided");
-      const employee = await getEmployee(site.id, cur.employeeId);
-      if (!employee) throw new PunchError("That employee is no longer in the employee list.", 404, "missing");
+      if (cur.folded) throw new PunchError("These can't be approved together. Add the right ones with Add punch, then decline this.", 409, "folded");
+      const own = await getEmployee(site.id, cur.employeeId);
+      if (own && body.employeeId && body.employeeId !== own.id) throw new PunchError(`This is ${own.name}'s, who is on the employee list.`, 409, "other_person");
+      if (!own && !body.employeeId) throw new PunchError(`${cur.employeeName} is no longer on the employee list. Choose who this punch is for.`, 409, "choose");
+      const employee = own ?? (await getEmployee(site.id, body.employeeId!));
+      if (!employee) throw new PunchError("That person isn't on this location's employee list.", 404, "missing");
       const at = body.at ? new Date(body.at).toISOString() : cur.at;
       if (Date.parse(at) > Date.now() + 5 * 60_000) throw new PunchError("A punch can't be in the future.", 400, "time");
-      const note = body.note || `Fix request from the kiosk${cur.note ? `: ${cur.note}` : ""}`;
+      const note = body.note || fixNote(cur);
       // Same path as "Add punch" on Live: validated against the sequence, note kept with the punch.
       const { punch } = await recordPunch({
         id: `adm_${cur.id}`, site, employee, type: cur.type, at, source: "admin", deviceId: null,
         note: note.slice(0, 300), audience: "admin", force: body.force, meta: { fixRequestId: cur.id },
       });
-      const next: FixRequest = { ...cur, status: "approved", decidedAt: new Date().toISOString(), decidedBy: actor.userName, reason: note.slice(0, 300), punchId: punch.id, at };
-      return { list: list.map((r) => (r.id === id ? next : r)), result: next };
+      const next: FixRequest = { ...cur, status: "approved", decidedAt: new Date().toISOString(), decidedBy: actor.userName, reason: note.slice(0, 300), punchId: punch.id, at, ...(own ? {} : { givenTo: { id: employee.id, name: employee.name } }) };
+      return { list: list.map((r) => (r.id === id ? next : r)), result: { next, employee } };
     });
-    audit({ ...actor, action: "kiosk.fix-request.approve", target: `site:${site.id}`, detail: `${out.employeeName}: ${FIX_TYPE_LABELS[out.type]} at ${out.at}` });
+    const { next, employee } = out;
+    audit({
+      ...actor, action: "kiosk.fix-request.approve", target: `site:${site.id}`,
+      detail: `${fixWords(next)} at ${next.at}${next.givenTo ? `. ${next.employeeName} is no longer on the list, so ${actor.userName} chose ${employee.name} (${employee.id})` : employee.name !== next.employeeName ? `. Now called ${employee.name}` : ""}`,
+    });
     kioskSignal(site.id, "fix_request");
-    res.json(out);
+    res.json(next);
   }));
   app.post("/api/sites/:siteId/fix-requests/:id/decline", h(async (req, res) => {
     const site = await siteOr404(req, res); if (!site) return;
@@ -206,7 +277,7 @@ export function registerKioskFeatureAdminRoutes(app: Express) {
       const next: FixRequest = { ...cur, status: "declined", decidedAt: new Date().toISOString(), decidedBy: actor.userName, reason: body.reason };
       return { list: list.map((r) => (r.id === id ? next : r)), result: next };
     });
-    audit({ ...actor, action: "kiosk.fix-request.decline", target: `site:${site.id}`, detail: `${out.employeeName}: ${FIX_TYPE_LABELS[out.type]}${body.reason ? ` (${body.reason})` : ""}` });
+    audit({ ...actor, action: "kiosk.fix-request.decline", target: `site:${site.id}`, detail: `${fixWords(out)}${body.reason ? ` (${body.reason})` : ""}` });
     kioskSignal(site.id, "fix_request");
     res.json(out);
   }));

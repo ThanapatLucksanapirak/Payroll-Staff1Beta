@@ -10,7 +10,7 @@ import { computeTimesheet } from "@shared/payExtras";
 import { docToMeta, rowToDoc, shiftsToCsv } from "@shared/legacy";
 import { parseScheduleItems } from "@shared/importers/schedule";
 import { configIsPersistent, managedSupabase, loadConfig } from "./config";
-import { db, dbStatus, retryInit, switchDatabase, testDatabase } from "./db";
+import { databaseUsable, db, dbStatus, retryInit, switchDatabase, testDatabase } from "./db";
 import { maintenanceGate, withMaintenance } from "./maintenance";
 import { SETUP_SQL, type TimesheetRow } from "./db/types";
 import * as settings from "./settings";
@@ -27,7 +27,7 @@ import { NEVER_BACKED_UP, backupPath, listBackups, readBackup, runBackup } from 
 import { gzipSize, restoreMemoryProblem } from "./memoryGuard";
 import { listLocations, pullTimecards } from "./square";
 import { extractPdfText } from "./pdf";
-import { invalidateEmployeeCache, isEmployeeDirectoryKey, restoreWithheldPins, withholdPins } from "./employees";
+import { currentNames, invalidateEmployeeCache, isEmployeeDirectoryKey, restoreWithheldPins, withholdPins } from "./employees";
 import { type Punch, punchSchema } from "@shared/punches";
 import { invalidateDeviceCache, kioskHostGuard, registerKioskRoutes, registerTimeClockAdminRoutes } from "./kiosk";
 import { registerScheduleRoutes } from "./schedule";
@@ -313,9 +313,12 @@ export function registerRoutes(app: Express) {
   registerShareRoutes(app); // email finalized payroll PDFs to accountants
 
   // ── Public ──────────────────────────────────────────────────────────────────
+  // 503 when the database can't be used: the updater then goes back to the version before (deploy/lib/common.sh)
+  // and Mission Control raises an alarm. The page is public, so the reason is only in the server's log.
   app.get("/api/health", h(async (_req, res) => {
+    const ok = await databaseUsable();
     const st = dbStatus();
-    res.json({ ok: true, db: { connected: st.connected, kind: st.kind } });
+    res.status(ok ? 200 : 503).json({ ok, db: { connected: st.connected, kind: st.kind } });
   }));
 
   // ── Sign-in, users, activity log ────────────────────────────────────────────
@@ -475,7 +478,9 @@ export function registerRoutes(app: Express) {
     const row = await store.getTimesheet(String(req.params.id));
     if (!row) return res.status(404).json({ error: "This timesheet no longer exists." });
     const sites = await settings.getSites();
-    const doc = rowToDoc(row, ctxFor(sites, row.site_id));
+    const saved = rowToDoc(row, ctxFor(sites, row.site_id));
+    // A finalized timesheet is shown as it was paid. Any other opens with the names people have now.
+    const doc = saved.status === "final" ? saved : await currentNames(saved, { id: row.id, createdAt: row.created_at });
     const published = publishedRecord(await getPublishedMap(), row.id, row.meta_json?.status, row.meta_json?.deletedAt);
     res.json({ id: row.id, doc, createdAt: row.created_at, updatedAt: row.updated_at, deletedAt: row.meta_json?.deletedAt ?? null, legacy: !(row.meta_json?.version >= 2), publishedAt: published?.at ?? null });
   }));
@@ -562,7 +567,8 @@ export function registerRoutes(app: Express) {
     const store = await db();
     const cur = await store.getTimesheet(String(req.params.id));
     if (!cur) return res.status(404).json({ error: "This timesheet no longer exists." });
-    const doc = rowToDoc(cur, ctxFor(await settings.getSites(), cur.site_id));
+    // The copy is a new timesheet, so it takes the names people have now with it.
+    const doc = { ...(await currentNames(rowToDoc(cur, ctxFor(await settings.getSites(), cur.site_id)), { id: cur.id, createdAt: cur.created_at })) };
     doc.label = `${doc.label || doc.filename || "Timesheet"} (copy)`;
     doc.status = "draft";
     res.json(await store.insertTimesheet(await rowFromDoc(doc)));

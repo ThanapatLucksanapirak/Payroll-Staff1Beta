@@ -98,7 +98,10 @@ test("employees: create, unique PIN per location, hashed, import names", async (
   await A("PUT", `/api/sites/${siteId}/wages`, [{ name: "Cara Diaz" }, { name: "Ana Ruiz" }]);
   const sugg = await A("GET", `/api/sites/${siteId}/employee-suggestions`);
   assert.deepEqual(sugg.body.map((s: any) => s.name), ["Cara Diaz"]);
-  const imp = await A("POST", `/api/sites/${siteId}/employees/import`, { names: ["Cara Diaz"] });
+  // She has a saved rate here, so someone says first that it's the same person.
+  const ask = await A("POST", `/api/sites/${siteId}/employees/import`, { names: ["Cara Diaz"] });
+  assert.deepEqual([ask.body.created, ask.body.needsDecision], [[], [{ name: "Cara Diaz", from: "saved rates" }]]);
+  const imp = await A("POST", `/api/sites/${siteId}/employees/import`, { names: ["Cara Diaz"], samePerson: ["Cara Diaz"] });
   assert.equal(imp.body.created.length, 1);
   assert.equal(imp.body.created[0].hasPin, false);
   const list = await A("GET", `/api/sites/${siteId}/employees`);
@@ -218,9 +221,12 @@ test("offline replay is idempotent and the device time must be sane", async () =
   assert.equal(today.body.punches.filter((p: any) => p.id === pid).length, 1, "stored once");
 
   const future = await K("POST", "/api/kiosk/punch", { id: randomUUID(), type: "in", pin: "5678", at: new Date(Date.now() + 10 * 60_000).toISOString() });
-  assert.equal(future.status, 422);
+  assert.deepEqual([future.status, future.body], [200, { held: true }], "kept for a manager, not saved as a punch");
   const old = await K("POST", "/api/kiosk/punch", { id: randomUUID(), type: "in", pin: "5678", at: new Date(Date.now() - 25 * 3600_000).toISOString() });
-  assert.equal(old.status, 422);
+  assert.deepEqual([old.status, old.body], [200, { held: true }]);
+  const kept = (await A("GET", `/api/sites/${siteId}/fix-requests`)).body;
+  assert.equal(kept.length, 2);
+  assert.ok(kept.every((r: any) => r.status === "pending" && r.employeeName === "Ben Lee"));
   assert.equal((await K("POST", "/api/kiosk/punch", { id: "bad id!", type: "in", pin: "5678" })).status, 400);
 });
 

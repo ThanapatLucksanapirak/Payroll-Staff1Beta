@@ -9,8 +9,9 @@
 //    the permission decides (instead of the rule's role need). Rules without one
 //    keep their role need, and routes in a few areas (schedule, approvals,
 //    reports) additionally need that area's permission.
-//  - Without "pay.view", every numeric money field (rates, amounts, totals) in
-//    JSON answered to GET /api/* is replaced by 0, so new routes are covered too.
+//  - Without "pay.view", every numeric money field (rates, amounts, totals,
+//    labor cost and sales) in JSON answered to GET /api/* is replaced by 0, so new routes are covered too.
+//    Those zeros are marked, and a request that sends them back is refused, whatever access the person has by then.
 //  - The bootstrap / me / status payloads carry `user.permissions`, so the UI
 //    hides what the user can't use.
 import type { Express, NextFunction, Request, Response } from "express";
@@ -23,6 +24,7 @@ import { db } from "./db";
 import type { DataStore } from "./db/types";
 import { actorOf, audit } from "./audit";
 import { type UserRecord, isAdmin } from "./users";
+import { PAY_HIDDEN, hasHiddenPay, looksZeroed } from "../client/src/components/pay/hiddenPay";
 
 export const PERMISSIONS_KEY = "permissions:roles";
 
@@ -66,46 +68,92 @@ export async function hasPermission(user: Pick<UserRecord, "role">, perm: Permis
 }
 
 // ── Money redaction ──────────────────────────────────────────────────────────
-const MONEY_KEY = /^(amount|rate|pay|wage|wages|cash|bank|check|tips?|gross|net|deductions|lumpSum|total_pay|totalPay|cost|salary)$|(Rate|Pay|Amount|Wages?|Cost|Tips|Salary|Cash|Total)$/;
+const MONEY_KEY = /^(amount|rate|pay|wage|wages|cash|bank|check|tips?|gross|net|deductions|lumpSum|total_pay|totalPay|cost|salary|sales|labor|bonuses|docked|paidSoFar|installment|perPeriod|repaid)$|(Rate|Pay|Amount|Wages?|Cost|Tips|Salary|Cash|Total|Bonus|Bonuses|Deductions?|Docked|Premium|Repayments)$/;
 const NOT_MONEY = new Set(["employeeTotal", "shiftTotal", "hoursTotal", "minutesTotal"]);
+
+// Words that can also be a count or minutes: money only in an object that has the `beside` field.
+const MONEY_BESIDE: { beside: string; keys: string[] }[] = [
+  { beside: "paidSoFar", keys: ["projected", "remaining"] }, // payroll forecast
+  { beside: "advanceId", keys: ["scheduled", "remaining"] }, // an advance on a timesheet, or due on one
+  { beside: "repaid", keys: ["remaining"] }, // the list of advances
+  { beside: "recurringBonus", keys: ["holiday", "advance"] }, // one person's pay extras
+  { beside: "labor", keys: ["pct"] }, // labor % of sales: whoever knows the day's sales can work the labor cost out from it
+];
+
+// GET /sites/:id/sales answers { date: amount }, so there is no field name to go by.
+const SALES_BY_DATE = /^\/sites\/[^/]+\/sales\/?$/i;
+const zeroNumbers = (v: any) => Object.fromEntries(Object.entries(v).map(([k, x]) => [k, typeof x === "number" ? 0 : x]));
 
 // A tips pool ({ total, perDay: { date: amount } }) keeps its money under plain names.
 const TIP_POOL = /^tips?$/i;
-function redactTipPool(t: any): any {
-  const out = { ...t };
+function redactTipPool(t: any, mark: boolean): any {
+  const out = { ...t, ...(mark ? { [PAY_HIDDEN]: true } : {}) };
   if (typeof out.total === "number") out.total = 0;
   if (out.perDay && typeof out.perDay === "object") out.perDay = Object.fromEntries(Object.keys(out.perDay).map((d) => [d, 0]));
   return out;
 }
 
-/** Replace every numeric money field with 0 (in place on a copy). */
-export function redactMoney<T>(value: T): T {
+/** Replace every numeric money field with 0 (in place on a copy). `mark`: also mark the objects that had one. */
+export function redactMoney<T>(value: T, mark = false): T {
   const walk = (v: any, depth: number): any => {
     if (depth > 40 || v === null || typeof v !== "object") return v;
     if (Array.isArray(v)) return v.map((x) => walk(x, depth + 1));
     const out: Record<string, unknown> = {};
+    let hid = false;
+    const beside = new Set(MONEY_BESIDE.filter((m) => m.beside in v).flatMap((m) => m.keys));
     for (const [k, x] of Object.entries(v)) {
-      if (typeof x === "number" && MONEY_KEY.test(k) && !NOT_MONEY.has(k)) out[k] = 0;
-      else if (TIP_POOL.test(k) && x && typeof x === "object" && !Array.isArray(x)) out[k] = redactTipPool(walk(x, depth + 1));
+      if (typeof x === "number" && (beside.has(k) || (MONEY_KEY.test(k) && !NOT_MONEY.has(k)))) { out[k] = 0; hid = true; }
+      else if (TIP_POOL.test(k) && x && typeof x === "object" && !Array.isArray(x)) out[k] = redactTipPool(walk(x, depth + 1), mark);
       else out[k] = walk(x, depth + 1);
     }
+    if (hid && mark) out[PAY_HIDDEN] = true;
     return out;
   };
   return walk(value, 0);
 }
 
+/** What someone without "pay.view" gets instead of `body`. A timesheet is marked as a whole, so any edit of it keeps the mark. */
+function hidePayIn(body: any, path: string): any {
+  if (SALES_BY_DATE.test(path)) return zeroNumbers(body);
+  const out = redactMoney(body, true);
+  return out.doc && typeof out.doc === "object" ? { ...out, doc: { ...out.doc, [PAY_HIDDEN]: true } } : out;
+}
+
+const TIMESHEET = /^\/timesheets\/([^/]+)\/?$/i;
+/**
+ * Whether a request would save hidden zeros over real pay. Pages from before the marks
+ * don't say they had the real amounts (`sawPay`), so theirs are compared with what is saved.
+ */
+async function sendsHiddenPay(req: Request): Promise<boolean> {
+  if (!req.body || typeof req.body !== "object") return false;
+  if (hasHiddenPay(req.body)) return true;
+  const id = req.method === "PUT" && req.body.doc && req.body.sawPay !== true ? TIMESHEET.exec(req.path)?.[1] : undefined;
+  if (!id) return false;
+  const row = await (await db()).getTimesheet(id);
+  return !!row && looksZeroed(req.body.doc, { employees: row.wages_json, manualEmployees: row.manual_employees_json, payExtras: row.meta_json?.payExtras });
+}
+const HIDDEN_PAY_MESSAGE = "This was opened while pay was hidden from you, so its amounts are blank and can't be saved. Reload the page to get the real ones.";
+
 const WITH_USER = new Set(["/bootstrap", "/auth/me", "/auth/status"]);
 
 /**
  * Mounted on /api after sign-in. Adds `permissions` to the user in the
- * bootstrap / me / status payloads, and hides money from users without "pay.view".
+ * bootstrap / me / status payloads, hides money from users without "pay.view",
+ * and refuses anything that sends hidden amounts back.
  */
 export function permissionsMiddleware() {
   return async (req: Request, res: Response, next: NextFunction) => {
     const user = res.locals.user as UserRecord | undefined;
-    if (!user || (req.method !== "GET" && req.method !== "HEAD")) return next();
+    if (!user) return next();
     let perms: Permission[];
-    try { perms = await permissionsOf(user); } catch (err) { return next(err); }
+    try {
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        if (!(await sendsHiddenPay(req))) return next();
+        // Open pages (older ones too) answer a 409 by offering to load the saved version.
+        return res.status((await permissionsOf(user)).includes("pay.view") ? 409 : 403).json({ error: HIDDEN_PAY_MESSAGE, payHidden: true });
+      }
+      perms = await permissionsOf(user);
+    } catch (err) { return next(err); }
     const hidePay = !perms.includes("pay.view");
     const p = req.path; // req.path changes once the request reaches a route
     const addUser = WITH_USER.has(p);
@@ -114,7 +162,7 @@ export function permissionsMiddleware() {
     res.json = (body: any) => {
       let out = body;
       if (res.statusCode < 400 && out && typeof out === "object") {
-        if (hidePay && !p.startsWith("/auth/")) { out = redactMoney(out); res.setHeader("X-Pay-Hidden", "1"); }
+        if (hidePay && !p.startsWith("/auth/")) { out = hidePayIn(out, p); res.setHeader("X-Pay-Hidden", "1"); }
         if (addUser) {
           if (p === "/auth/me") out = { ...out, permissions: perms };
           else if (out.user && typeof out.user === "object") out = { ...out, user: { ...out.user, permissions: perms } };

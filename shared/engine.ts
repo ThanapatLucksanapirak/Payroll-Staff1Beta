@@ -93,6 +93,11 @@ function groupDays(shifts: Shift[], rules: SiteRules): DayGroup[] {
   return out;
 }
 
+/** One person's shifts on days cancelled for them (not paid). */
+export function cancelledShifts(shifts: Shift[], adjustments: EmployeeConfig["adjustments"], rules: SiteRules): Shift[] {
+  return groupDays(shifts, rules).filter((g) => adjustments[g.key]?.cancelled).flatMap((g) => g.shifts);
+}
+
 export function classifyDay(group: { date: string; shifts: Shift[] }, rules: SiteRules): { dayType: DayType; notes: string; paidMinutes: number } {
   const start = Math.min(...group.shifts.map((s) => s.start));
   const end = Math.max(...group.shifts.map((s) => s.end));
@@ -236,7 +241,7 @@ export function computePayroll(input: ComputeInput): AnalysisResult {
             const wk = startOfWeek(g.date, rules.weekStartsOn);
             const used = weekRegular.get(wk) ?? 0;
             const usedToday = dayRegular.get(g.date) ?? 0;
-            const weeklyLeft = Math.max(0, rules.overtimeWeeklyHours - used);
+            const weeklyLeft = rules.overtimeWeeklyHours > 0 ? Math.max(0, rules.overtimeWeeklyHours - used) : Infinity; // 0 = no weekly limit
             const dailyLeft = rules.overtimeDailyHours > 0 ? Math.max(0, rules.overtimeDailyHours - usedToday) : Infinity;
             const regular = Math.min(hours, weeklyLeft, dailyLeft);
             otHours = Math.max(0, hours - regular);

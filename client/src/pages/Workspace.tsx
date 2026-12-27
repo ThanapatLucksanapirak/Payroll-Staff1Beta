@@ -1,13 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "wouter";
+import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, Banknote, Mail, BookOpen, Check, ChevronDown, ChevronLeft, Circle, CloudOff, Download, FileDown, FileSpreadsheet, FileText, Files, ListChecks, Loader2, Lock, Redo2, RefreshCw, Save, Table2, Undo2 } from "lucide-react";
 import { computePayroll } from "@shared/engine";
+import type { EmployeeConfig, TimesheetSummary } from "@shared/schema";
+import type { ClockShift } from "@shared/payrollChecklist";
 import { computeTimesheet, journalCsv, ytdStatementMap } from "@shared/payExtras";
 import { useApp } from "@/context/AppData";
 import { useTimesheet, type SaveState } from "@/hooks/useTimesheet";
-import { downloadBlob, finalizeDescription, safeFilename, timeAgo } from "@/lib/doc";
+import { downloadBlob, safeFilename, timeAgo } from "@/lib/doc";
+import { confirmFinal, takeCheck, withClockShifts } from "@/lib/closing";
 import { shiftsToCsv } from "@shared/importers/csv";
-import { errorMessage } from "@/lib/api";
+import { api, errorMessage } from "@/lib/api";
 import { can, canEdit, isAccountant, isAdmin } from "@/lib/roles";
 import { useToast } from "@/hooks/use-toast";
 import { useConfirm } from "@/components/ConfirmDialog";
@@ -27,6 +31,7 @@ import { usePaySync } from "@/hooks/usePaySync";
 import { invalidatePay, usePaySettings, useYtd } from "@/lib/pay";
 import { ExtrasTab } from "@/components/pay/ExtrasTab";
 import { ReopenDialog } from "@/components/pay/ReopenDialog";
+import { hasHiddenPay } from "@/components/pay/hiddenPay";
 import { VarianceCard } from "@/components/pay/VarianceCard";
 import { PublishPanel } from "@/components/pay/PublishPanel";
 import { ShareDialog, type ReportKind } from "@/components/pay/ShareDialog";
@@ -37,12 +42,14 @@ export function WorkspacePage({ id }: { id: string }) {
   const confirm = useConfirm();
   const readOnly = !canEdit(app.user);
   const accountant = isAccountant(app.user);
-  const ts = useTimesheet(id, { autosave: app.prefs.autosave && !readOnly });
+  const seesPay = can(app.user, "pay.view");
+  const ts = useTimesheet(id, { autosave: app.prefs.autosave && !readOnly, seesPay });
   const [tab, setTab] = useState("payroll");
   const [focusFlagged, setFocusFlagged] = useState(0);
-  const [checklist, setChecklist] = useState(false);
+  const [checklist, setChecklist] = useState(() => takeCheck(id)); // asked for from "Mark as final" in the list
   const [sharing, setSharing] = useState(false);
   const doc = ts.doc;
+  const createdAt = useQuery<TimesheetSummary[]>({ queryKey: ["/api/timesheets"] }).data?.find((t) => t.id === id)?.createdAt ?? null;
   const site = (doc && app.sites.find((s) => s.id === doc.siteId)) || app.site;
 
   // Follow the timesheet's location in the header switcher
@@ -50,10 +57,12 @@ export function WorkspacePage({ id }: { id: string }) {
 
   const result = useMemo(() => (doc ? computeTimesheet(doc, app.categories) : null), [doc, app.categories]);
   // Pay extras: keep a draft in step with the location (holidays, standing items, advances, rate history).
-  const paySync = usePaySync({ id, doc, edit: ts.edit, enabled: !readOnly, categories: app.categories });
+  const paySync = usePaySync({ id, doc, edit: ts.edit, enabled: !readOnly && !ts.payHidden, categories: app.categories });
   const pay = usePaySettings(doc?.siteId ?? app.site.id);
   const ytdYear = Number((result?.periodEnd || new Date().toISOString()).slice(0, 4));
   const ytd = useYtd(doc?.siteId ?? app.site.id, ytdYear, id, !!doc);
+  // Hidden amounts for someone who may see pay: this page's idea of their access may be out of date.
+  useEffect(() => { if (ts.payHidden && seesPay) void app.refresh(); }, [doc]); // eslint-disable-line react-hooks/exhaustive-deps
   const [reopening, setReopening] = useState(false);
   // After finalizing here, load the server's copy (it snapshots the extras and records advance repayments).
   const finalizing = useRef(false);
@@ -87,11 +96,12 @@ export function WorkspacePage({ id }: { id: string }) {
       </div>
     );
   }
-  if (!doc || !result) {
+  // The amounts are still the hidden ones from before access came back: wait for the real ones.
+  if (!doc || !result || (ts.payHidden && seesPay)) {
     return <div className="mx-auto max-w-7xl space-y-5 px-4 py-8 sm:px-8"><Skeleton className="h-4 w-24" /><Skeleton className="h-9 w-80" /><Skeleton className="h-9 w-72 rounded-[10px]" /><div className="grid gap-4 sm:grid-cols-4">{[0, 1, 2, 3].map((i) => <Skeleton key={i} className="h-24 rounded-xl" />)}</div><Skeleton className="h-64 rounded-xl" /></div>;
   }
 
-  const locked = doc.status === "final" || readOnly;
+  const locked = doc.status === "final" || readOnly || ts.payHidden;
   const title = doc.label || doc.filename || "Untitled timesheet";
   const periodTitle = result.periodStart ? `${app.date(result.periodStart)} – ${app.date(result.periodEnd)}` : "No dates yet";
   const props = { doc, result, site, locked, edit: ts.edit };
@@ -108,13 +118,16 @@ export function WorkspacePage({ id }: { id: string }) {
   /** Why "Email PDFs…" is greyed out, if it is. */
   const shareBlocked = doc.status !== "final" ? "Mark as final first" : ts.dirty ? "Save changes first" : null;
   const canFinalize = !readOnly && doc.status === "draft";
+  /** Add hours the time clock has and this timesheet lacks (from "Mark as final" or the checklist). */
+  const addHours = async (shifts: ClockShift[]) => {
+    const profile = app.prefs.autoApplySavedRates ? await api<EmployeeConfig[]>("GET", `/api/sites/${site.id}/wages`).catch(() => []) : [];
+    ts.edit((d) => withClockShifts(d, shifts, site, hasHiddenPay(profile) ? [] : profile));
+    setTab("shifts");
+    toast({ title: `${shifts.length} shift${shifts.length === 1 ? "" : "s"} added`, description: "Check the hours and pay, then mark it as final." });
+  };
+  const askFinal = (question: string) => confirmFinal(confirm, { title: question, isOwner: app.user.role === "owner", siteId: doc.siteId, start: result.periodStart, end: result.periodEnd, id, doc, createdAt, onAdd: locked ? undefined : (s) => void addHours(s) });
   const markFinal = async () => {
-    const ok = await confirm({
-      title: `Mark “${title}” as final?`,
-      description: finalizeDescription(app.user.role === "owner"),
-      confirmLabel: "Mark as final",
-    });
-    if (!ok) return;
+    if (!(await askFinal(`Mark “${title}” as final?`))) return;
     ts.edit((d) => ({ ...d, status: "final" }));
     setFinalRequested(true);
   };
@@ -249,9 +262,9 @@ export function WorkspacePage({ id }: { id: string }) {
         <TabsContent value="rates" className="mt-5"><RatesTab {...props} /></TabsContent>
         <TabsContent value="shifts" className="mt-5"><ShiftsTab {...props} /></TabsContent>
         <TabsContent value="extras" className="mt-5"><ExtrasTab {...props} pay={pay.settings} editable={!readOnly} resync={paySync.resync} /></TabsContent>
-        <TabsContent value="details" className="mt-5"><DetailsTab {...props} /></TabsContent>
+        <TabsContent value="details" className="mt-5"><DetailsTab {...props} askFinal={askFinal} /></TabsContent>
       </Tabs>
-      {checklist && <PayrollChecklistDialog site={site} period={result.periodStart ? { start: result.periodStart, end: result.periodEnd } : null} result={result} onTab={(t, i) => { setTab(t); if (i?.id === "flagged") setFocusFlagged(Date.now()); }} onClose={() => setChecklist(false)} />}
+      {checklist && <PayrollChecklistDialog site={site} period={result.periodStart ? { start: result.periodStart, end: result.periodEnd } : null} result={result} draft={canFinalize ? { id, doc, createdAt } : undefined} onAddHours={locked ? undefined : (s) => void addHours(s)} onTab={(t, i) => { setTab(t); if (i?.id === "flagged") setFocusFlagged(Date.now()); }} onClose={() => setChecklist(false)} />}
       <ReopenDialog timesheet={reopening ? { id, siteId: doc.siteId, title } : null} onClose={() => setReopening(false)} onReopened={() => void ts.reload()} />
     </div>
   );

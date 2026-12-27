@@ -1,10 +1,11 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { Category, Prefs, Site } from "@shared/schema";
 import { formatDate, formatTime } from "@shared/dates";
 import { queryClient } from "@/lib/api";
 import { safeStorage } from "@/lib/storage";
 import { type SessionUser, can } from "@/lib/roles";
+import { hasHiddenPay } from "@/components/pay/hiddenPay";
 
 export interface Bootstrap {
   sites: Site[];
@@ -55,6 +56,15 @@ export function AppDataProvider({ children, fallback }: { children: ReactNode; f
     mq?.addEventListener?.("change", fn);
     return () => mq?.removeEventListener?.("change", fn);
   }, [q.data]);
+
+  // Access to pay came back: fetch again everything that was loaded with hidden amounts,
+  // so no page shows (or starts an edit from) those zeros.
+  const seesPay = q.data ? can(q.data.user, "pay.view") : null;
+  const sawPay = useRef(seesPay);
+  useEffect(() => {
+    if (sawPay.current === false && seesPay) void queryClient.resetQueries({ predicate: (x) => x.queryKey[0] !== "/api/bootstrap" && hasHiddenPay(x.state.data) });
+    if (seesPay != null) sawPay.current = seesPay;
+  }, [seesPay]);
 
   const setSiteId = useCallback((id: string) => {
     setSiteIdState(id);

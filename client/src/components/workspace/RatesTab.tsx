@@ -15,6 +15,7 @@ import { Field, NumberInput, Section } from "./fields";
 import { EmptyState } from "@/components/ui/empty-state";
 import type { WsProps } from "./types";
 import { SaveRatesDialog } from "@/components/pay/SaveRatesDialog";
+import { hasHiddenPay } from "@/components/pay/hiddenPay";
 
 const CUSTOM = "custom";
 
@@ -59,6 +60,7 @@ export function RatesTab(p: WsProps) {
     setBusy("load");
     try {
       const profile = await api<EmployeeConfig[]>("GET", `/api/sites/${site.id}/wages`);
+      if (hasHiddenPay(profile)) { toast({ title: "Pay is hidden from you", description: "The saved rates weren't loaded.", variant: "destructive" }); return; }
       if (!profile.length) { toast({ title: "No saved rates yet", description: `Use "Save as defaults" to store rates for ${site.name}.` }); return; }
       const { matched } = applyProfile(doc.employees, profile);
       edit((d) => ({ ...d, employees: applyProfile(d.employees, profile).employees }));

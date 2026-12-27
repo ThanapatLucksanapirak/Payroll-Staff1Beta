@@ -4,7 +4,7 @@ import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Camera, CameraOff, Check, Coffee, Loader2, MapPin, Megaphone, Plus, Trash2, Wrench, X } from "lucide-react";
 import { type Punch, type PunchType, PUNCH_LABELS } from "@shared/punches";
-import { type FixRequest, type ShiftNote, FIX_TYPE_LABELS } from "@shared/kiosk";
+import { type FixRequestView, type ShiftNote, fixLabel, fixNote } from "@shared/kiosk";
 import type { FaceAlert } from "@shared/face";
 import { instantToLocal, localToInstant, minutesToInput, inputToMinutes, todayISO, addDays } from "@shared/dates";
 import { api, errorMessage, queryClient } from "@/lib/api";
@@ -161,18 +161,37 @@ export function FaceAlerts({ siteId, tz, editable }: { siteId: string; tz: strin
   );
 }
 
-export function FixRequests({ siteId, tz, editable }: { siteId: string; tz: string; editable: boolean }) {
+interface Person { id: string; name: string; active: boolean }
+/** Who a request is about, by their name now. */
+const personOf = (r: FixRequestView) => r.nameNow ?? r.employeeName;
+/** Punches with a wrong PIN shown before "Show all", so a run of them can't bury the other requests. */
+const UNCONFIRMED_SHOWN = 3;
+
+export function FixRequests({ siteId, tz, editable, employees }: { siteId: string; tz: string; editable: boolean; employees: Person[] }) {
   const key = ["/api/sites", siteId, "fix-requests"];
-  const q = useQuery<FixRequest[]>({ queryKey: key, staleTime: 0 });
+  const q = useQuery<FixRequestView[]>({ queryKey: key, staleTime: 0 });
   useKioskEvents(siteId, "fix_request", key);
   const { toast } = useToast();
-  const [approve, setApprove] = useState<FixRequest | null>(null);
-  const [decline, setDecline] = useState<FixRequest | null>(null);
+  const [approve, setApprove] = useState<FixRequestView | null>(null);
+  const [decline, setDecline] = useState<FixRequestView | null>(null);
   const [showDone, setShowDone] = useState(false);
+  const [showAll, setShowAll] = useState(false);
+  const [declining, setDeclining] = useState(false);
+  const confirm = useConfirm();
   const list = q.data ?? [];
   const pending = list.filter((r) => r.status === "pending");
+  const unconfirmed = pending.filter((r) => r.unverified && !r.folded);
+  // The request that stands for the extra ones (folded) is always shown.
+  const shown = [...pending.filter((r) => !r.unverified || r.folded), ...(showAll ? unconfirmed : unconfirmed.slice(0, UNCONFIRMED_SHOWN))];
   const decided = list.filter((r) => r.status !== "pending").slice(0, 10);
   if (q.isLoading || (!pending.length && !decided.length)) return null;
+  const declineUnconfirmed = async () => {
+    if (!(await confirm({ title: `Decline ${unconfirmed.length} punches?`, description: "These came with a PIN that couldn't be confirmed. No punches are added.", confirmLabel: "Decline all", destructive: true }))) return;
+    setDeclining(true);
+    try { for (const r of unconfirmed) await api("POST", `/api/sites/${siteId}/fix-requests/${r.id}/decline`, { reason: "PIN not confirmed" }); } catch (e) { toast({ title: "Couldn't decline them all", description: errorMessage(e), variant: "destructive" }); }
+    setDeclining(false);
+    void queryClient.invalidateQueries({ queryKey: key });
+  };
 
   return (
     <section data-testid="section-fix-requests">
@@ -184,36 +203,63 @@ export function FixRequests({ siteId, tz, editable }: { siteId: string; tz: stri
           <p className="px-4 py-3 text-[13px] text-muted-foreground">No requests waiting.</p>
         ) : (
           <ul className="divide-y divide-border/70" data-testid="list-fix-requests">
-            {[...pending, ...(showDone ? decided : [])].map((r) => (
+            {[...shown, ...(showDone ? decided : [])].map((r) => (
               <li key={r.id} className="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-2.5 text-[13px]">
                 <Wrench className="h-4 w-4 shrink-0 text-muted-foreground" />
                 <div className="min-w-0 flex-1 basis-48">
-                  <p className="break-words"><b className="font-semibold">{r.employeeName}</b> · {FIX_TYPE_LABELS[r.type]} at <b className="font-medium">{when(r.at, tz)}</b></p>
+                  {r.folded ? <FoldedPunches r={r} tz={tz} /> : <p className="break-words"><b className="font-semibold">{personOf(r)}</b>{r.nameNow && ` (was ${r.employeeName})`} · {fixLabel(r)} at <b className="font-medium">{when(r.at, tz)}</b>{r.unverified && <Badge variant="warning" className="ml-2 align-middle" data-testid={`badge-unconfirmed-${r.id}`}>PIN not confirmed</Badge>}</p>}
+                  {r.queuedId && !r.folded && <p className="break-words text-xs text-muted-foreground">Saved offline on the tablet. {r.refused}</p>}
                   {r.note && <p className="break-words text-xs text-muted-foreground">“{r.note}”</p>}
-                  {r.status !== "pending" && <p className="text-xs text-muted-foreground">{r.status === "approved" ? "Approved" : "Declined"}{r.decidedBy ? ` by ${r.decidedBy}` : ""}{r.status === "declined" && r.reason ? `: ${r.reason}` : ""}</p>}
+                  {r.status !== "pending" && <p className="text-xs text-muted-foreground">{r.status === "approved" ? "Approved" : "Declined"}{r.decidedBy ? ` by ${r.decidedBy}` : ""}{r.givenTo ? ` for ${r.givenTo.name}` : ""}{r.status === "declined" && r.reason ? `: ${r.reason}` : ""}</p>}
                 </div>
                 {r.status === "pending" ? (
                   editable ? (
                     <div className="flex shrink-0 gap-1.5">
                       <Button size="sm" variant="ghost" className="text-muted-foreground" onClick={() => setDecline(r)} data-testid={`button-decline-${r.id}`}><X /> Decline</Button>
-                      <Button size="sm" onClick={() => setApprove(r)} data-testid={`button-approve-${r.id}`}><Check /> Approve</Button>
+                      {!r.folded && <Button size="sm" onClick={() => setApprove(r)} data-testid={`button-approve-${r.id}`}><Check /> Approve</Button>}
                     </div>
                   ) : <Badge variant="warning">Waiting</Badge>
                 ) : <Badge variant={r.status === "approved" ? "success" : "secondary"}>{r.status === "approved" ? "Approved" : "Declined"}</Badge>}
               </li>
             ))}
+            {unconfirmed.length > UNCONFIRMED_SHOWN && (
+              <li className="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-2.5 text-[13px]" data-testid="row-unconfirmed">
+                <p className="min-w-0 flex-1 basis-48 text-muted-foreground">{unconfirmed.length} punches with a PIN that couldn't be confirmed.</p>
+                <Button size="sm" variant="ghost" onClick={() => setShowAll((v) => !v)}>{showAll ? "Show fewer" : "Show all"}</Button>
+                {editable && <Button size="sm" variant="ghost" className="text-muted-foreground" disabled={declining} onClick={() => void declineUnconfirmed()} data-testid="button-decline-unconfirmed">{declining && <Loader2 className="animate-spin" />}Decline all</Button>}
+              </li>
+            )}
           </ul>
         )}
       </div>
-      {approve && <ApproveDialog r={approve} siteId={siteId} tz={tz} onClose={() => setApprove(null)} onDone={() => { setApprove(null); toast({ title: "Approved, punch added" }); void queryClient.invalidateQueries({ queryKey: key }); }} />}
+      {approve && <ApproveDialog r={approve} siteId={siteId} tz={tz} employees={employees} onClose={() => setApprove(null)} onDone={() => { setApprove(null); toast({ title: "Approved, punch added" }); void queryClient.invalidateQueries({ queryKey: key }); }} />}
       {decline && <DeclineDialog r={decline} siteId={siteId} onClose={() => setDecline(null)} onDone={() => { setDecline(null); toast({ title: "Request declined" }); void queryClient.invalidateQueries({ queryKey: key }); }} />}
     </section>
   );
 }
 
-function ApproveDialog({ r, siteId, tz, onClose, onDone }: { r: FixRequest; siteId: string; tz: string; onClose: () => void; onDone: () => void }) {
+/** The punches with a wrong PIN that came while the list was full. */
+function FoldedPunches({ r, tz }: { r: FixRequestView; tz: string }) {
+  const all = r.folded ?? [];
+  const more = (r.foldedCount ?? all.length) - all.length;
+  return (
+    <div data-testid={`folded-${r.id}`}>
+      <p className="font-semibold">{r.foldedCount} more punch{r.foldedCount === 1 ? "" : "es"} with a wrong PIN</p>
+      <p className="text-xs text-muted-foreground">The list was full when they came. Add any that are right with Add punch, then decline this.</p>
+      <ul className="mt-1 max-h-40 overflow-y-auto text-xs text-muted-foreground">
+        {all.map((x) => <li key={x.id} className="break-words">{x.name} · {PUNCH_LABELS[x.type] ?? x.type} at {when(x.at, tz)}</li>)}
+        {more > 0 && <li>And {more} more. An administrator can see them in Settings → Activity.</li>}
+      </ul>
+    </div>
+  );
+}
+
+function ApproveDialog({ r, siteId, tz, employees, onClose, onDone }: { r: FixRequestView; siteId: string; tz: string; employees: Person[]; onClose: () => void; onDone: () => void }) {
   const dt = useLocalDateTime(r.at, tz);
-  const [note, setNote] = useState(`Fix request from the kiosk${r.note ? `: ${r.note}` : ""}`);
+  // No longer on the employee list: the manager chooses who it's for.
+  const [who, setWho] = useState(r.choose?.preselect ?? "");
+  const people = useMemo(() => [...employees].sort((a, b) => a.name.localeCompare(b.name)), [employees]);
+  const [note, setNote] = useState(fixNote(r));
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const conflict = !!problem && /doesn't fit/.test(problem);
@@ -222,7 +268,7 @@ function ApproveDialog({ r, siteId, tz, onClose, onDone }: { r: FixRequest; site
     if (!at) { setProblem("Enter a date and time."); return; }
     setBusy(true); setProblem(null);
     try {
-      await api("POST", `/api/sites/${siteId}/fix-requests/${r.id}/approve`, { at, note: note.trim() || undefined, force: conflict });
+      await api("POST", `/api/sites/${siteId}/fix-requests/${r.id}/approve`, { at, note: note.trim() || undefined, force: conflict, ...(r.choose ? { employeeId: who } : {}) });
       onDone();
     } catch (e) { setProblem(errorMessage(e)); } finally { setBusy(false); }
   };
@@ -231,9 +277,18 @@ function ApproveDialog({ r, siteId, tz, onClose, onDone }: { r: FixRequest; site
       <DialogContent className="max-w-md">
         <DialogHeader>
           <DialogTitle>Approve fix request</DialogTitle>
-          <DialogDescription className="break-words">{r.employeeName} · {FIX_TYPE_LABELS[r.type]}. This adds the punch, with the note kept on it.</DialogDescription>
+          <DialogDescription className="break-words">{personOf(r)} · {fixLabel(r)}. This adds the punch, with the note kept on it.</DialogDescription>
         </DialogHeader>
         <div className="space-y-3">
+          {r.unverified && <p className="rounded-lg bg-amber-50 px-3 py-2 text-[13px] text-amber-950 ring-1 ring-amber-200 dark:bg-amber-950/30 dark:text-amber-100 dark:ring-amber-800">{r.refused} Ask {personOf(r)} before you approve it.</p>}
+          {r.choose && (
+            <Field label="Who is this punch for?" hint={`${r.employeeName} is no longer on the employee list.${people.some((p) => p.id === r.choose!.preselect) ? "" : ` To approve this for ${r.employeeName}, add them back under Employees first, even if they've left for good. You can remove them again afterwards.`}`}>
+              <Select value={who} onValueChange={setWho}>
+                <SelectTrigger data-testid="select-approve-person"><SelectValue placeholder="Choose a person" /></SelectTrigger>
+                <SelectContent>{people.map((p) => <SelectItem key={p.id} value={p.id}>{p.name}{p.active ? "" : " (inactive)"}</SelectItem>)}</SelectContent>
+              </Select>
+            </Field>
+          )}
           <div className="grid grid-cols-2 gap-3">
             <Field label="Date"><Input type="date" value={dt.date} onChange={(e) => dt.setDate(e.target.value)} /></Field>
             <Field label={`Time (${tz})`}><Input type="time" value={dt.time} onChange={(e) => dt.setTime(e.target.value)} data-testid="input-approve-time" /></Field>
@@ -248,14 +303,14 @@ function ApproveDialog({ r, siteId, tz, onClose, onDone }: { r: FixRequest; site
         </div>
         <DialogFooter>
           <Button variant="outline" onClick={onClose}>Cancel</Button>
-          <Button disabled={busy} onClick={save} data-testid="button-confirm-approve">{busy && <Loader2 className="animate-spin" />}{conflict ? "Approve anyway" : "Approve"}</Button>
+          <Button disabled={busy || (!!r.choose && !people.some((p) => p.id === who))} onClick={save} data-testid="button-confirm-approve">{busy && <Loader2 className="animate-spin" />}{conflict ? "Approve anyway" : "Approve"}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
   );
 }
 
-function DeclineDialog({ r, siteId, onClose, onDone }: { r: FixRequest; siteId: string; onClose: () => void; onDone: () => void }) {
+function DeclineDialog({ r, siteId, onClose, onDone }: { r: FixRequestView; siteId: string; onClose: () => void; onDone: () => void }) {
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
@@ -268,7 +323,7 @@ function DeclineDialog({ r, siteId, onClose, onDone }: { r: FixRequest; siteId: 
       <DialogContent className="max-w-md">
         <DialogHeader>
           <DialogTitle>Decline fix request</DialogTitle>
-          <DialogDescription className="break-words">{r.employeeName} · {FIX_TYPE_LABELS[r.type]}. No punch is added.</DialogDescription>
+          <DialogDescription className="break-words">{r.folded ? `${r.foldedCount} punches with a wrong PIN. None are added.` : `${personOf(r)} · ${fixLabel(r)}. No punch is added.`}</DialogDescription>
         </DialogHeader>
         <Field label="Reason (optional)"><Textarea rows={2} value={reason} maxLength={300} onChange={(e) => setReason(e.target.value)} placeholder="e.g. You were off that day" /></Field>
         {problem && <p className="rounded-lg bg-danger-soft px-3 py-2 text-[13px] font-medium text-danger" role="alert">{problem}</p>}

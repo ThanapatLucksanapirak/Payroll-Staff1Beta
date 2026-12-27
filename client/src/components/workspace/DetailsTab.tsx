@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import { RotateCcw } from "lucide-react";
 import { useApp } from "@/context/AppData";
 import { useConfirm } from "@/components/ConfirmDialog";
-import { finalizeDescription } from "@/lib/doc";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -11,7 +10,8 @@ import { RulesEditor } from "@/components/settings/RulesEditor";
 import { Field, Section } from "./fields";
 import type { WsProps } from "./types";
 
-export function DetailsTab(p: WsProps) {
+/** `askFinal`: the check and question before closing, the same as the toolbar's. */
+export function DetailsTab(p: WsProps & { askFinal: (question: string) => Promise<boolean> }) {
   const app = useApp();
   const confirm = useConfirm();
   const { doc, edit, locked, site } = p;
@@ -41,7 +41,7 @@ export function DetailsTab(p: WsProps) {
           </Field>
           <Field label="Status" hint={doc.status === "final" ? "Locked. An owner can reopen it from the banner above." : "Finalizing locks the timesheet and takes any advance repayments."}>
             <Select value={doc.status} onValueChange={async (v) => {
-              if (v === "final" && !(await confirm({ title: "Mark this timesheet as final?", description: finalizeDescription(app.user.role === "owner"), confirmLabel: "Mark as final" }))) return;
+              if (v === "final" && !(await p.askFinal("Mark this timesheet as final?"))) return;
               edit((d) => ({ ...d, status: v as any }));
             }} disabled={doc.status === "final"}>
               <SelectTrigger data-testid="select-details-status"><SelectValue /></SelectTrigger>
@@ -87,7 +87,9 @@ export function DetailsTab(p: WsProps) {
             {Object.keys(doc.rules.weekdayOverrides).length > 0 && <li>{Object.keys(doc.rules.weekdayOverrides).length} weekday override(s)</li>}
             <li>Split shifts {doc.rules.mergeSameDayShifts ? "combined into one day" : "counted separately"}</li>
             <li>Flagged days on a day rate pay {doc.rules.flaggedDayPay === "none" ? "nothing until you set them as a full or half day" : `the ${doc.rules.flaggedDayPay}-day rate`}. Hourly staff are paid for all hours worked, including flagged days.</li>
-            {doc.rules.overtimeEnabled && <li>Overtime after {doc.rules.overtimeWeeklyHours} h/week at {doc.rules.overtimeMultiplier}×</li>}
+            {doc.rules.overtimeEnabled && (doc.rules.overtimeWeeklyHours > 0 || doc.rules.overtimeDailyHours > 0) && (
+              <li>Overtime after {[doc.rules.overtimeWeeklyHours > 0 && `${doc.rules.overtimeWeeklyHours} h/week`, doc.rules.overtimeDailyHours > 0 && `${doc.rules.overtimeDailyHours} h/day`].filter(Boolean).join(" or ")} at {doc.rules.overtimeMultiplier}×</li>
+            )}
             {doc.rules.roundingMinutes > 0 && <li>Time rounded to {doc.rules.roundingMinutes} min</li>}
           </ul>
         )}

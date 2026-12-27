@@ -309,13 +309,15 @@ test("punch with station and photo; photo served only to editors; not in backups
     assert.equal(fresh.status, 422, JSON.stringify(fresh.body));
     assert.equal(fresh.body.code, "photo");
   }
-  // An offline time can't be used to dodge the check for long: the server only takes one from the last 24 hours, not ahead of its clock
+  // An offline time can't be used to dodge the check for long: the server only takes one from the last 24 hours, not ahead of its clock.
+  // The rest wait for a manager, who declines them here (see kiosk-offline.test.ts).
   const ahead = await K("POST", "/api/kiosk/punch", { id: randomUUID(), type: "break_start", pin: "1234", photo: null, at: new Date(Date.now() + 5 * 60_000).toISOString() });
-  assert.equal(ahead.status, 422);
-  assert.equal(ahead.body.code, "time");
+  assert.deepEqual([ahead.status, ahead.body], [200, { held: true }]);
   const old = await K("POST", "/api/kiosk/punch", { id: randomUUID(), type: "break_start", pin: "1234", photo: null, at: new Date(Date.now() - 25 * 3600_000).toISOString() });
-  assert.equal(old.status, 422);
-  assert.equal(old.body.code, "time");
+  assert.deepEqual([old.status, old.body], [200, { held: true }]);
+  const heldOnes = (await A("GET", `/api/sites/${siteId}/fix-requests`)).body;
+  assert.equal(heldOnes.length, 5, "those two, and the three refused over their photo");
+  for (const r of heldOnes) assert.equal((await A("POST", `/api/sites/${siteId}/fix-requests/${r.id}/decline`, {})).status, 200);
   // Punches queued while offline (an `at` over 2 minutes old) are never lost over a photo: kept, flagged "No face"
   assert.equal((await A("PATCH", `/api/punches/${pid}`, { at: new Date(Date.now() - 30 * 60_000).toISOString(), note: "earlier" })).status, 200);
   const queued = await K("POST", "/api/kiosk/punch", { id: randomUUID(), type: "break_start", pin: "1234", photo: null, at: new Date(Date.now() - 10 * 60_000).toISOString() });

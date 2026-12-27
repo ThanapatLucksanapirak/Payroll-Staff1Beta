@@ -342,16 +342,28 @@ export async function setupRequired(): Promise<boolean> {
   return users.length === 0;
 }
 
+/** What an account may reach, and whether its sign-ins are still good: when this changes, open live streams end. */
+export const accessKey = (u: Pick<UserRecord, "role" | "siteIds" | "active" | "sessionVersion">) => JSON.stringify([u.role, u.siteIds, u.active, u.sessionVersion]);
+
+const accessListeners = new Set<(userId: string) => void>();
+/** Call `fn` with the id of each account whose access changed, was deleted or was signed out everywhere (in this process). */
+export function onAccessChange(fn: (userId: string) => void) { accessListeners.add(fn); }
+
 /** Change the accounts under the lock. `fn` may mutate the array it is given and returns a result. */
 async function mutate<T>(fn: (users: UserRecord[]) => T | Promise<T>): Promise<T> {
   return locked(async () => {
     const store = await db();
-    const users = (await loadUnlocked(store)).map((u) => ({
+    const old = await loadUnlocked(store);
+    const users = old.map((u) => ({
       ...u, siteIds: [...u.siteIds], twoFactor: u.twoFactor ? { ...u.twoFactor, recovery: [...u.twoFactor.recovery] } : u.twoFactor,
     }));
     const result = await fn(users);
     await store.setSetting(USERS_KEY, JSON.stringify(users));
     remember(store, users);
+    for (const was of old) {
+      const is = users.find((u) => u.id === was.id);
+      if (!is || accessKey(is) !== accessKey(was)) for (const l of accessListeners) l(was.id);
+    }
     return result;
   });
 }

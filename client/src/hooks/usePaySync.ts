@@ -3,6 +3,7 @@ import type { Category, TimesheetDoc } from "@shared/schema";
 import { computePayroll } from "@shared/engine";
 import { docEmployeeKeys, syncPayExtras } from "@shared/payExtras";
 import { PAY_RESYNC_EVENT, fetchPayContext } from "@/lib/pay";
+import { hasHiddenPay } from "@/components/pay/hiddenPay";
 
 function periodOf(doc: TimesheetDoc, categories: Category[]) {
   const r = computePayroll({ shifts: doc.shifts, employees: doc.employees, manualEmployees: doc.manualEmployees, categories, rules: doc.rules });
@@ -30,6 +31,7 @@ export function usePaySync(opts: { id: string; doc: TimesheetDoc | null; edit: (
       .then((ctx) => {
         if (!live) return;
         setError(null);
+        if (hasHiddenPay(ctx)) { last.current = ""; return; } // access was just taken away: its zeros would drop the standing items
         edit((d) => (d.status === "final" ? d : syncPayExtras(d, ctx, periodOf(d, categories))));
       })
       .catch((e) => { if (live) { setError(String(e?.message ?? e)); last.current = ""; } });

@@ -20,7 +20,7 @@ import {
   type Preview, type PreviewItem, FIELD_LABEL, PROVIDER_LABEL, SYNC_PROVIDERS, buildPlan, joinName, normFields, splitName,
 } from "@shared/employeeSync";
 import * as settings from "./settings";
-import { type StoredEmployee, listEmployees, mutateDirectory, nameSuggestions } from "./employees";
+import { type StoredEmployee, everyone, formerHolder, listEmployees, mutateDirectory, payHistory } from "./employees";
 import { type SquareTeamMember, type TeamMemberChanges, SquareError, createTeamMember, getTeamMember, listTeamMembers, updateTeamMember } from "./square";
 import { maintenanceActive } from "./maintenance";
 import { type ToastEmployee, ToastError, createToastEmployee, getToastCreds, getToastEmployee, listToastEmployees, renameToastEmployee, setToastEmployeeActive, toastNameProblem, toastPhone } from "./toast";
@@ -298,6 +298,7 @@ async function snapshot(site: Site, p: EmployeeProvider): Promise<Preview> {
   const elsewhere = new Set(listed.elsewhere.map((r) => r.externalId));
   const plan = buildPlan(locals, [...listed.people, ...listed.elsewhere]);
   const history = await payHistory(site.id);
+  const people = await everyone(site.id);
   const takenNames = new Map(employees.map((e) => [employeeKey(e.name), e]));
   const items: PreviewItem[] = plan.items
     // Someone linked but no longer at this location who was never linked: not ours to bring in.
@@ -310,7 +311,11 @@ async function snapshot(site: Site, p: EmployeeProvider): Promise<Preview> {
         const taken = takenNames.get(employeeKey(i.remote.name));
         if (taken) blocked = `${taken.name} is already in the list and linked to someone else, so this person can't be added with the same name. Rename one of them first.`;
         const from = history.get(employeeKey(i.remote.name));
-        if (from && !taken) hist = `${i.remote.name} already has pay history here (${from}). Only bring them in if it's the same person.`;
+        const was = from && !taken ? formerHolder(people, i.remote.name) : undefined;
+        if (was) blocked = employees.some((e) => e.id === was.id)
+          ? `${was.name} is already on the list and used to be called ${i.remote.name}. Same person? Give both the same email. Someone else? Change the name slightly in ${PROVIDER_LABEL[p.id]} first.`
+          : `${i.remote.name} was renamed to ${was.name} before leaving. Same person? Use ${was.name} in ${PROVIDER_LABEL[p.id]}. Someone else? Change the name slightly there first.`;
+        if (from && !taken) hist = `${i.remote.name} already has pay history here (${from}). Only bring them in if it's the same person. If it's someone else, change the name slightly in ${PROVIDER_LABEL[p.id]} first.`;
       }
       // Linked people's Square hours come in under the app's name. If pay so far was
       // under Square's name, say so: their saved rate and advances are under that name.
@@ -323,26 +328,6 @@ async function snapshot(site: Site, p: EmployeeProvider): Promise<Preview> {
   const counts = { new: 0, match: 0, linked: 0, ambiguous: 0, gone: 0, local: 0 } as Plan["counts"];
   for (const i of items) counts[i.kind === "linked" && i.elsewhere ? "gone" : i.kind]++;
   return { provider: p.id, label: status.label, scopeName: status.scopeName, items, counts, skipped: listed.skipped, ...(p.write ? { writable: p.write.writable } : {}) };
-}
-
-/**
- * Names with pay history at this location, and where it is: saved rates, rate
- * history, advances, standing items, finalized timesheets and recent drafts.
- */
-async function payHistory(siteId: string): Promise<Map<string, string>> {
-  const out = new Map<string, string>();
-  const add = (name: unknown, from: string) => {
-    const k = employeeKey(String(name ?? ""));
-    if (k && !out.has(k)) out.set(k, from);
-  };
-  const pay = await import("./pay");
-  for (const w of await settings.getWageProfile(siteId)) add(w.name, "saved rates");
-  for (const r of Object.values(await pay.getRateHistory(siteId))) add(r.name, "rate history");
-  for (const a of await pay.getAdvances(siteId)) add(a.employee, "advances");
-  for (const r of (await pay.getPaySettings(siteId)).recurring ?? []) add((r as any).employee, "standing bonuses or deductions");
-  for (const t of await pay.finalizedFor(siteId)) for (const e of t.result.employees) add(e.name, "finalized timesheets");
-  for (const s of await nameSuggestions(siteId)) add(s.name, s.from.toLowerCase());
-  return out;
 }
 
 // ── Apply ─────────────────────────────────────────────────────────────────────
@@ -405,7 +390,7 @@ export async function applySync(site: Site, p: EmployeeProvider, requested: Appl
           if (!remote) { fail(req.key, name, `${label} no longer lists this person.`); continue; }
           if (item.kind !== "new") { fail(req.key, name, "This person matches an employee already in the list. Link them instead."); continue; }
           if (item.blocked) { fail(req.key, name, item.blocked); continue; }
-          if (item.history && !req.sameAsHistory) { fail(req.key, name, item.history); continue; }
+          if (item.history && (!req.sameAsHistory || formerHolder(list, remote.name))) { fail(req.key, name, item.history); continue; }
           if (list.some((e) => employeeKey(e.name) === employeeKey(remote.name))) { fail(req.key, name, `${remote.name} is already in the list for this location.`); continue; }
           const id = `emp_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
           const e: StoredEmployee = {

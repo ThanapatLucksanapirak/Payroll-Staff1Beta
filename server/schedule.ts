@@ -10,8 +10,8 @@ import type { Express, NextFunction, Request, Response } from "express";
 import { z } from "zod";
 import type { Shift, Site } from "@shared/schema";
 import { addDays, daysBetween, instantToLocal, isISODate, todayISO } from "@shared/dates";
-import { computePayroll } from "@shared/engine";
 import { rowToDoc } from "@shared/legacy";
+import { computeTimesheet } from "@shared/payExtras";
 import { STALE_SHIFT_HOURS, localRange, punchesToShifts } from "@shared/punches";
 import {
   type ScheduleApiResponse, type ScheduleSettings, type ScheduleWeek, type ScheduledShift, type TimeOff, DEFAULT_SCHEDULE_SETTINGS,
@@ -156,7 +156,11 @@ async function punchShifts(site: Site, start: string, end: string): Promise<Shif
   return applyScheduleRules(site, punchesToShifts(punches, { timezone: site.rules.timezone, start, end, names }), start, end);
 }
 
-/** Saved timesheets' shifts and daily pay for dates in range (final ones first, then most recent). */
+/**
+ * Saved timesheets' shifts and daily pay for dates in range (final ones first, then most recent).
+ * Finalized ones count what was paid. Labor is each day's base pay after docks: a day's `pay` never
+ * has tips, holiday premiums, bonuses, deductions or advances in it, and manual employees are left out.
+ */
 async function timesheetDays(site: Site, from: string, to: string): Promise<{ days: Record<string, DayCost>; shifts: Shift[] }> {
   const store = await db();
   const def = await settings.defaultSiteId();
@@ -174,8 +178,7 @@ async function timesheetDays(site: Site, from: string, to: string): Promise<{ da
       const row = await store.getTimesheet(t.id);
       if (!row) continue;
       const doc = rowToDoc(row, { defaultSiteId: site.id, rules: site.rules });
-      const r = computePayroll({ shifts: doc.shifts, employees: doc.employees, manualEmployees: [], categories, rules: doc.rules });
-      const daily = dailyFromEmployees(r.employees, from, to);
+      const daily = dailyFromEmployees(computeTimesheet(doc, categories).employees.filter((e) => !e.isManual), from, to);
       for (const [d, v] of Object.entries(daily)) if (!taken.has(d)) days[d] = v;
       for (const s of doc.shifts) if (s.date >= from && s.date <= to && !taken.has(s.date)) shifts.push(s);
       for (const d of Object.keys(daily)) taken.add(d);

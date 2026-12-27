@@ -360,5 +360,9 @@ export class SupabaseStore implements DataStore {
     else if (h.missingTables.length) h.error = "The time clock's punches table is missing. Run the setup SQL to use the kiosk.";
     return h;
   }
+  /** Reads only: whether Supabase takes changes can't be seen without sending one. */
+  async check() {
+    await Promise.all([this.getSetting("health"), this.req("GET", "/recent_uploads?select=id&limit=1")]);
+  }
   close() { /* stateless */ }
 }

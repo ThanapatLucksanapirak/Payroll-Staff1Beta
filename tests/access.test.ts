@@ -170,7 +170,7 @@ test("default permissions keep every role's current access", async () => {
   }
   const doc = (await call("GET", `/api/timesheets/${tsA}`, undefined, { as: "owner" })).body.doc;
   const pid = await (async () => {
-    const emp = await call("POST", `/api/sites/${siteA}/employees`, { name: "Ana Ruiz" }, { as: "owner" });
+    const emp = await call("POST", `/api/sites/${siteA}/employees`, { name: "Ana Ruiz", samePerson: true }, { as: "owner" });
     assert.equal(emp.status, 200, JSON.stringify(emp.body));
     const r = await call("POST", `/api/sites/${siteA}/punches`, { employeeId: emp.body.id, type: "in", at: "2026-01-05T15:00:00.000Z", note: "forgot" }, { as: "owner" });
     assert.equal(r.status, 200, JSON.stringify(r.body));
