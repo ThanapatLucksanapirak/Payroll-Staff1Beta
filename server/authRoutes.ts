@@ -13,7 +13,7 @@ import { loginTargetId,
 } from "./users";
 import { verifyHash } from "./passwords";
 import { loginStep } from "./twofactor";
-import { PASSWORD_LOGIN_OFF, oidcEnabled, passwordLoginEnabled, registerOidcRoutes } from "./oidc";
+import { PASSWORD_LOGIN_OFF, oidcEnabled, passwordLoginEnabled, phoneSignInUrl, registerOidcRoutes } from "./oidc";
 
 type Handler = (req: Request, res: Response) => Promise<unknown>;
 const h = (fn: Handler) => (req: Request, res: Response, next: NextFunction) => { fn(req, res).catch(next); };
@@ -65,7 +65,9 @@ export function registerAuthRoutes(app: Express) {
     // `sso`: whether the sign-in page shows "Sign in with passkey" (single sign-on is set up on the server).
     res.json({ setupRequired: await setupRequired().catch(() => false), authenticated: !!user, appName, db, user: user ? toPublic(user) : null, sso: oidcEnabled(),
       // `passwordLogin`: false when the owner switched username + password off (PAYROLL_PASSWORD_LOGIN=off); the page then shows only the passkey button.
-      passwordLogin: passwordLoginEnabled() });
+      passwordLogin: passwordLoginEnabled(),
+      // `phoneSignIn`: where "Sign in with my phone" goes; null for no button.
+      phoneSignIn: phoneSignInUrl() });
   }));
 
   app.post("/api/auth/login", h(async (req, res) => {

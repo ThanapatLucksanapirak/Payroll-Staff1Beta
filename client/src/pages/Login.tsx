@@ -7,7 +7,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { api, errorMessage, session } from "@/lib/api";
 import { BrandPanel } from "@/components/BrandPanel";
 import { TwoFactorStep } from "@/components/TwoFactorLogin";
-import { SSO_NEEDS_TAILSCALE, SSO_NOT_ANSWERING_PASSKEY_ONLY, SSO_OWNERS_ONLY, SSO_PASSKEY_ONLY, SSO_TRY_AGAIN, giveUpIfStuck, ssoMessage } from "@shared/sso";
+import { PHONE_SIGNIN_HELP, SSO_NEEDS_TAILSCALE, SSO_NOT_ANSWERING_PASSKEY_ONLY, SSO_OWNERS_ONLY, SSO_PASSKEY_ONLY, SSO_TRY_AGAIN, giveUpIfStuck, ssoMessage } from "@shared/sso";
 
 /** The passkey mark every Shijiri sign-in page uses (a person with a key): the same drawing as Mission Control's. */
 function PasskeyIcon({ className }: { className?: string }) {
@@ -32,7 +32,7 @@ function takeSsoOutcome(): string {
   } catch { return ""; }
 }
 
-export function LoginPage({ appName, setupRequired, sso = false, passwordLogin = true, dbError, onDone }: { appName: string; setupRequired: boolean; /** Show "Sign in with passkey" (single sign-on is set up on the server). */ sso?: boolean; /** False when the server has username + password switched off: only the passkey button shows. */ passwordLogin?: boolean; dbError?: string | null; onDone: () => void }) {
+export function LoginPage({ appName, setupRequired, sso = false, passwordLogin = true, phoneSignIn, dbError, onDone }: { appName: string; setupRequired: boolean; /** Show "Sign in with passkey" (single sign-on is set up on the server). */ sso?: boolean; /** False when the server has username + password switched off: only the passkey button shows. */ passwordLogin?: boolean; /** Where "Sign in with my phone" goes; none: no button. */ phoneSignIn?: string | null; dbError?: string | null; onDone: () => void }) {
   // Passkey only: no username or password field at all. First-run setup (no accounts yet) keeps its form.
   const passkeyOnly = sso && !passwordLogin && !setupRequired;
   const [username, setUsername] = useState("");
@@ -206,6 +206,15 @@ export function LoginPage({ appName, setupRequired, sso = false, passwordLogin =
                 <>
                   <p className="mt-[7px] text-[12.5px] leading-[18px] text-muted-foreground">Your Shijiri sign-in. Uses Face ID, Touch ID or your phone.</p>
                   <p className="mt-[3px] text-[12.5px] leading-[18px] text-muted-foreground" data-testid="text-sso-owners-only">{SSO_OWNERS_ONLY}</p>
+                </>
+              )}
+              {/* On a tablet or a shared device: a plain link (a full page load) to the dashboard's QR sign-in. */}
+              {phoneSignIn && (
+                <>
+                  <a href={phoneSignIn} className={`${outlineCls} mt-3 min-h-12 w-full text-[15px]`} data-testid="link-phone-signin">
+                    <Smartphone className="h-[18px] w-[18px] shrink-0 text-muted-foreground" aria-hidden="true" />Sign in with my phone
+                  </a>
+                  <p className="mt-[7px] text-[12.5px] leading-[18px] text-muted-foreground" data-testid="text-phone-signin">{PHONE_SIGNIN_HELP}</p>
                 </>
               )}
             </>

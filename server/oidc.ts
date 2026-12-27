@@ -84,6 +84,19 @@ function oidcConfig(): OidcConfig | null {
   return { issuer, clientId, clientSecret };
 }
 
+/**
+ * Where "Sign in with my phone" goes, or null for no button: the owner's dashboard, which is at "dashboard." on the
+ * same domain as a sign-in service at "id.". DASHBOARD_URL sets it when it's somewhere else.
+ */
+export function phoneSignInUrl(): string | null {
+  const issuer = oidcConfig()?.issuer;
+  if (!issuer) return null;
+  const set = safeUrl((process.env.DASHBOARD_URL ?? "").trim());
+  const host = new URL(issuer).hostname;
+  const origin = set?.origin ?? (host.startsWith("id.") ? `https://dashboard.${host.slice(3)}` : null);
+  return origin && `${origin}/phone-sign-in?back=payroll`;
+}
+
 /** True when the sign-in service only signs people in with a passkey, so Payroll's own code is not asked again. */
 export const oidcTrustedMfa = () => (process.env.OIDC_TRUSTED_MFA ?? "").trim().toLowerCase() === "true";
 

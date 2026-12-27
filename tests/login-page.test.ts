@@ -119,13 +119,13 @@ test("the sign-in page does not show a server command to everyone", () => {
 
 // ── Password sign-in switched off on the server (PAYROLL_PASSWORD_LOGIN=off) ──
 // The page is drawn for real here (no browser needed), so "no password field" is what a person gets, not what the source says.
-async function draw(props: { sso?: boolean; passwordLogin?: boolean; setupRequired?: boolean }) {
+async function draw(props: { sso?: boolean; passwordLogin?: boolean; setupRequired?: boolean; phoneSignIn?: string | null }) {
   const React = await import("react");
   const { renderToStaticMarkup } = await import("react-dom/server");
   // The test runner compiles JSX the old way (React.createElement); the app's own build doesn't need this.
   (globalThis as { React?: unknown }).React ??= React;
   const { LoginPage } = await import("../client/src/pages/Login");
-  return renderToStaticMarkup(React.createElement(LoginPage, { appName: "Shijiri Payroll", setupRequired: props.setupRequired ?? false, sso: props.sso, passwordLogin: props.passwordLogin, onDone: () => {} }));
+  return renderToStaticMarkup(React.createElement(LoginPage, { appName: "Shijiri Payroll", setupRequired: props.setupRequired ?? false, sso: props.sso, passwordLogin: props.passwordLogin, phoneSignIn: props.phoneSignIn, onDone: () => {} }));
 }
 
 test("password sign-in off: the page shows only 'Sign in with passkey', with no username or password field", async () => {
@@ -180,4 +180,19 @@ test("password sign-in off: no message coming back from single sign-on points at
   assert.equal(ssoMessage("failed"), SSO_MESSAGES.failed);
   assert.equal(ssoMessage("failed", { passwordLogin: true }), SSO_MESSAGES.failed);
   assert.equal(ssoMessage("unknown", { passwordLogin: false }), SSO_MESSAGES.unknown);
+});
+
+test("'Sign in with my phone' sits under the passkey button and goes where the server says", async () => {
+  const phoneSignIn = "https://dashboard.example.com/phone-sign-in?back=payroll";
+  for (const props of [{ sso: true, phoneSignIn }, { sso: true, passwordLogin: false, phoneSignIn }]) {
+    const html = await draw(props);
+    const link = html.match(/<a [^>]*data-testid="link-phone-signin"[^>]*>(.*?)<\/a>/)?.[0] ?? "";
+    assert.ok(link.includes(`href="${phoneSignIn}"`) && link.includes("Sign in with my phone"), link);
+    assert.doesNotMatch(link, /target=/, "a full page load in the same tab");
+    assert.ok(html.includes("An owner scans a code with their phone."));
+    assert.ok(html.indexOf('data-testid="link-sso"') < html.indexOf('data-testid="link-phone-signin"'));
+    assert.ok(html.indexOf('data-testid="link-phone-signin"') < html.indexOf('data-testid="link-kiosk"'));
+  }
+  for (const props of [{ sso: true }, { sso: true, phoneSignIn: null }, { sso: false, phoneSignIn }, { sso: true, setupRequired: true, phoneSignIn }])
+    assert.ok(!(await draw(props)).includes("phone-sign"), JSON.stringify(props));
 });

@@ -1025,3 +1025,24 @@ test("Unlink passkey sign-in: owners and administrators only, written to the act
     assert.equal((await signedIn(a)).status, 200);
   });
 });
+
+test("'Sign in with my phone': the dashboard next to the sign-in service, or DASHBOARD_URL, or no button", async () => {
+  const { phoneSignInUrl } = await import("../server/oidc");
+  const keys = ["OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "DASHBOARD_URL"] as const;
+  const was = keys.map((k) => process.env[k]);
+  try {
+    Object.assign(process.env, { OIDC_ISSUER: "https://id.example.com/", OIDC_CLIENT_ID: "payroll", OIDC_CLIENT_SECRET: "x" });
+    delete process.env.DASHBOARD_URL;
+    assert.equal(phoneSignInUrl(), "https://dashboard.example.com/phone-sign-in?back=payroll");
+    assert.equal((await go(new Map(), "GET", "/api/auth/status")).body.phoneSignIn, phoneSignInUrl());
+    process.env.DASHBOARD_URL = "https://home.example.org/";
+    assert.equal(phoneSignInUrl(), "https://home.example.org/phone-sign-in?back=payroll");
+    process.env.DASHBOARD_URL = "javascript:alert(1)";
+    assert.equal(phoneSignInUrl(), "https://dashboard.example.com/phone-sign-in?back=payroll");
+    delete process.env.DASHBOARD_URL;
+    process.env.OIDC_ISSUER = "https://login.example.com";
+    assert.equal(phoneSignInUrl(), null);
+    delete process.env.OIDC_ISSUER;
+    assert.equal(phoneSignInUrl(), null);
+  } finally { keys.forEach((k, i) => { if (was[i] === undefined) delete process.env[k]; else process.env[k] = was[i]; }); }
+});

@@ -17,6 +17,7 @@ few short bullets written for the people who use the app, not for developers.
 - Live updates stop as soon as someone loses access to a location.
 - Reports by employee and labor cost use what was actually paid, including tips, bonuses and advances.
 - If an update can't use the database, the server now notices and goes back to the version before.
+- The sign-in page has "Sign in with my phone" under the passkey button: an owner scans a code with their phone.
 - After this update, reload the Payroll page on every tablet.
 - The sign-in page can show "Sign in with passkey" next to username and password. It appears once single sign-on is set up on the server, and uses your Shijiri sign-in. Your username and password keep working exactly as before.
 - It only signs in people who already have an account here, matched by their email (the notification email under Settings → Users, or a username that is an email). Anyone else is told to ask the owner. Nobody is added by signing in.

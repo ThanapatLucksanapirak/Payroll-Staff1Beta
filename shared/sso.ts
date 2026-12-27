@@ -41,6 +41,10 @@ export const SSO_OWNERS_ONLY = "Owners only for now. Managers: use your username
 /** Under the passkey button when password sign-in is switched off: the passkey is the only way in. */
 export const SSO_PASSKEY_ONLY = "Sign in with your Shijiri passkey. Ask the owner if you need access.";
 
+/** Under "Sign in with my phone": the owner's dashboard shows a QR code, an owner approves it on their phone, and the
+ *  device comes back to Payroll's own passkey start. The server says where the dashboard is. */
+export const PHONE_SIGNIN_HELP = "An owner scans a code with their phone.";
+
 // ── Sign-in service not answering ────────────────────────────────────────────
 // The sign-in service is public now (it used to be Tailscale only). If it does not answer, the browser would wait
 // on the sign-in page for a minute and then show its own "can't open the page"
