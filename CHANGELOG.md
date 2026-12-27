@@ -6,7 +6,7 @@ Settings → About, next to the matching update.
 Add an entry with every pull request: a `## YYYY-MM-DD · Title (#74)` heading and a
 few short bullets written for the people who use the app, not for developers.
 
-## 2026-12-27 · Safer payroll: missed punches, names, hidden pay and closing
+## 2026-12-27 · Safer payroll, sign in with passkey, and access keys for your dashboard (#75)
 - Clock-ins an offline tablet couldn't save now wait for a manager on Live instead of disappearing.
 - Renaming someone keeps their pay rate, advances and pay history. If a new name belongs to someone with pay history, you're asked whether it's the same person.
 - Before you mark a timesheet as final, it names punches still waiting, forgotten clock-outs, hours on the time clock that aren't in it, and shifts that look already paid on another timesheet.
@@ -18,8 +18,6 @@ few short bullets written for the people who use the app, not for developers.
 - Reports by employee and labor cost use what was actually paid, including tips, bonuses and advances.
 - If an update can't use the database, the server now notices and goes back to the version before.
 - After this update, reload the Payroll page on every tablet.
-
-## 2026-12-19 · Sign in with passkey, and access keys for your dashboard (#75)
 - The sign-in page can show "Sign in with passkey" next to username and password. It appears once single sign-on is set up on the server, and uses your Shijiri sign-in. Your username and password keep working exactly as before.
 - It only signs in people who already have an account here, matched by their email (the notification email under Settings → Users, or a username that is an email). Anyone else is told to ask the owner. Nobody is added by signing in.
 - If two-factor sign-in is on for your account, you're still asked for your code.
